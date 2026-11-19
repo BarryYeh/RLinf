@@ -67,7 +67,7 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 | `collect_rollouts.py` | Rolls a policy out in LIBERO and saves every episode | `.venv` |
 | `anchor/select.py` | Picks imagination start points shortly before real failures (see [Failure anchors](#failure-anchors)) | `.venv` |
 | `anchor/score.py` | The failure scores `anchor/select.py --method` chooses from | — |
-| `anchor/compare_anchors.py` | Compares the anchors of several `anchor/select.py` outputs (separation AUROC, alarms per task) | `.venv` |
+| `anchor/compare_anchors.py` | Compares the anchors of several `anchor/select.py` outputs (separation AUROC, alarms per task); `--report` writes the rate tables | `.venv` |
 | `imagine_rollouts.py` | Rolls a policy out in the WM (closed loop), or replays real actions in it (open loop) | OpenSora venv |
 | `reward/judge.py` | Labels real or imagined episodes as successes with Robometer (`--model robometer`), the DINO head (`--model dino`), or the world model's ResNet reward model (`--model resnet`) | Robometer venv, `.venv`, OpenSora venv |
 | `reward/train.py` | Trains a reward model; `--model dino` caches DINOv3 and CLIP features, then trains the head | `.venv` |
@@ -114,7 +114,8 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 |---|---|---|---|
 | `real` | Base policy in LIBERO on the imagination states | 4 reruns per state (1,200 episodes) | ~2 h |
 | `anchors` | Only with `ANCHOR_METHOD` set: [failure anchors](#failure-anchors) from the real run | `rnd_oe` recommended; 6-chunk sums, per-step threshold at the 90th percentile, first crossing, 16-step lead | — |
-| `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts | ~18 h |
+| `anchor_report` | Only with `ANCHOR_METHOD` set: `anchor_report.md`, the anchors' alarm rates (TPR, TNR, FPR, FNR), median anchor, and states from anchor / reset, all tasks and per task (`anchor/compare_anchors.py --report`) | — | seconds |
+| `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts, part p on GPU p % `NGPU` | ~18 h |
 | `judge` | Robometer and DINO-head success calls on the imagined rollouts; the head's decide the export (Robometer's with `JUDGE_HEAD=`) | threshold 0.5, 3 scores in a row; Robometer every 8 steps, head clips ending every 8 steps | ~1 h |
 | `export` | One dataset per task: per state, the top 4 judged successes, cut at `success_step` | — | minutes |
 | `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half | — | ~1.4 h each |

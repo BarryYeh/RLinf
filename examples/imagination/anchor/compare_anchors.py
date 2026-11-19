@@ -23,6 +23,13 @@ Markdown:
   ``H``;
 - alarms: failures alarmed, successes alarmed before their first success, and the
   anchor steps of failures, overall and per task.
+
+``--report`` also writes each file's rate table to a Markdown file, all tasks and then
+one row per task. An alarm is a predicted failure: TPR is the share of failures
+alarmed (FNR = 1 - TPR), FPR the share of successes alarmed before their first
+success (TNR = 1 - FPR). The median anchor is over the failures' anchor steps, and
+states from anchor / reset counts the states whose ``sources`` are failure anchors
+or, with no failed rerun, the reset frame.
 """
 
 import argparse
@@ -32,6 +39,17 @@ from pathlib import Path
 import numpy as np
 
 HORIZONS = (64, 96, 128, 160, 192)
+RATE_HEADER = (
+    "Task",
+    "Failures",
+    "Successes",
+    "TPR",
+    "TNR",
+    "FPR",
+    "FNR",
+    "Median anchor",
+    "States from anchor / reset",
+)
 
 
 def auroc(positive: np.ndarray, negative: np.ndarray) -> float:
@@ -43,9 +61,51 @@ def auroc(positive: np.ndarray, negative: np.ndarray) -> float:
     return float(greater + 0.5 * ties)
 
 
+def percent(count: int, total: int) -> str:
+    return f"{100 * count / total:.1f}%" if total else "-"
+
+
+def rate_row(name: str, rows: list[dict], sources: dict[str, list]) -> list[str]:
+    """One rate-table row over ``rows`` (``anchors.json`` episodes) and the states'
+    ``sources``."""
+    failed = [r for r in rows if not r["success"]]
+    succeeded = [r for r in rows if r["success"]]
+    alarmed = sum(r["anchor_reason"] == "alarm" for r in failed)
+    early = sum(0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded)
+    anchors = [r["anchor_step"] for r in failed]
+    states = {str(r["state_id"]) for r in rows} & set(sources)
+    from_anchor = states & {str(r["state_id"]) for r in failed}
+    return [
+        name,
+        str(len(failed)),
+        str(len(succeeded)),
+        percent(alarmed, len(failed)),
+        percent(len(succeeded) - early, len(succeeded)),
+        percent(early, len(succeeded)),
+        percent(len(failed) - alarmed, len(failed)),
+        f"{np.median(anchors):.0f}" if anchors else "-",
+        f"{len(from_anchor)} / {len(states - from_anchor)}",
+    ]
+
+
+def rate_table(data: dict) -> list[str]:
+    """Markdown rate table of an ``anchors.json``: all tasks, then each task."""
+    rows, sources = data["episodes"], data["sources"]
+    lines = [
+        "| " + " | ".join(RATE_HEADER) + " |",
+        "|" + "---|" * len(RATE_HEADER),
+    ]
+    table = [rate_row("All", rows, sources)]
+    for task in sorted({r["task_id"] for r in rows}):
+        task_rows = [r for r in rows if r["task_id"] == task]
+        table.append(rate_row(str(task), task_rows, sources))
+    return lines + ["| " + " | ".join(row) + " |" for row in table]
+
+
 class Anchors:
     def __init__(self, path: Path, label: str | None):
         data = json.loads(path.read_text())
+        self.data = data
         combine = f" {data['settings']['combine']} "
         self.label = label or combine.join(data["methods"])
         rows = data["episodes"]
@@ -83,6 +143,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("anchors", nargs="+", type=Path, help="anchors.json files.")
     parser.add_argument("--labels", nargs="+", help="One label per file.")
+    parser.add_argument(
+        "--report", type=Path, help="Markdown file for the rate tables."
+    )
     args = parser.parse_args()
     if args.labels and len(args.labels) != len(args.anchors):
         raise ValueError(
@@ -111,6 +174,24 @@ def main() -> None:
     for task in sorted(set(runs[0].task.tolist())):
         for run in runs:
             print(f"| {task} | {run.label} | {run.alarms(run.task == task)} |")
+
+    if args.report:
+        lines = []
+        for path, run in zip(args.anchors, runs):
+            lines += [f"## Anchor detection: {run.label}", "", f"`{path}`", ""]
+            lines += rate_table(run.data) + [""]
+        lines += [
+            "- An alarm is a predicted failure.",
+            "- TPR: failures alarmed / failures; FNR = 1 - TPR.",
+            "- FPR: successes alarmed before their first success / successes; "
+            "TNR = 1 - FPR.",
+            "- Median anchor: over the failures' anchor steps.",
+            "- States from anchor / reset: states whose imagination starts from "
+            "failure anchors / from the reset frame (no failed rerun), from `sources`.",
+            "",
+        ]
+        args.report.write_text("\n".join(lines))
+        print(f"\nWrote {args.report}")
 
 
 if __name__ == "__main__":

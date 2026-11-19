@@ -15,17 +15,20 @@
 
 # One run of the imagination SFT protocol (README "Protocol"), resumable.
 #
-#   real     the base policy on the imagination states, K reruns
-#   anchors  with ANCHOR_METHOD set, start points shortly before each real failure
-#   imagine  N closed-loop rollouts per state in the world model, PARTS in parallel,
-#            part p on GPU p % NGPU
-#   judge    Robometer and DINO success head (JUDGE_HEAD) calls on the imagined
-#            rollouts; the head's calls decide the export, Robometer's with JUDGE_HEAD=
-#   export   per task, the top KEEP judged successes per state, cut at success
-#   sft      demos only, and demos + imagined at 50/50 (equal weight per task)
-#   eval     base, demos, imagined on the test states, 2 reruns
-#   monitor  open-loop replay of the validation run, judged on both sides
-#   report   report.md / report.json
+#   real           the base policy on the imagination states, K reruns
+#   anchors        with ANCHOR_METHOD set, start points shortly before each real failure
+#   anchor_report  with ANCHOR_METHOD set, anchor_report.md: alarm rates (TPR, TNR,
+#                  FPR, FNR), median anchor, states from anchor / reset, per task
+#   imagine        N closed-loop rollouts per state in the world model, PARTS in
+#                  parallel, part p on GPU p % NGPU
+#   judge          Robometer and DINO success head (JUDGE_HEAD) calls on the imagined
+#                  rollouts; the head's calls decide the export, Robometer's with
+#                  JUDGE_HEAD=
+#   export         per task, the top KEEP judged successes per state, cut at success
+#   sft            demos only, and demos + imagined at 50/50 (equal weight per task)
+#   eval           base, demos, imagined on the test states, 2 reruns
+#   monitor        open-loop replay of the validation run, judged on both sides
+#   report         report.md / report.json
 #
 # Usage: run_protocol.sh <run_dir>. Settings are the environment variables below;
 # the first run records them in <run_dir>/protocol.json, and a later run with
@@ -146,6 +149,11 @@ select_anchors() {
     --seed "$SEED" "${extra[@]}" > "$RUN/anchors.log" 2>&1
 }
 
+anchor_report() {
+  $PY -m examples.imagination.anchor.compare_anchors "$RUN/anchors.json" \
+    --report "$RUN/anchor_report.md" > "$RUN/anchor_report.log" 2>&1
+}
+
 imagine() {
   local trials p pids=() start=(--anchor-step "$ANCHOR_STEP")
   [ -n "$ANCHOR_METHOD" ] && start=(--anchors "$RUN/anchors.json")
@@ -253,6 +261,7 @@ report() {
 
 stage real real
 [ -n "$ANCHOR_METHOD" ] && stage anchors select_anchors
+[ -n "$ANCHOR_METHOD" ] && stage anchor_report anchor_report
 stage imagine imagine
 stage judge judge_imagined "$RUN/imagined/all"
 stage export export_kept
