@@ -17,7 +17,8 @@
 #
 #   real     the base policy on the imagination states, K reruns
 #   anchors  with ANCHOR_METHOD set, start points shortly before each real failure
-#   imagine  N closed-loop rollouts per state in the world model, PARTS in parallel
+#   imagine  N closed-loop rollouts per state in the world model, PARTS in parallel,
+#            part p on GPU p % NGPU
 #   judge    Robometer and DINO success head (JUDGE_HEAD) calls on the imagined
 #            rollouts; the head's calls decide the export, Robometer's with JUDGE_HEAD=
 #   export   per task, the top KEEP judged successes per state, cut at success
@@ -53,6 +54,7 @@ ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-s
 JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
 SEED=${SEED:-0}
 PARTS=${PARTS:-4}
+NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
 TEST_TRIALS=${TEST_TRIALS:-}  # test trials per task, empty = all 50
 TEST_RERUNS=${TEST_RERUNS:-2}
@@ -162,7 +164,8 @@ for p in range(parts):
 ")"
   mkdir -p "$RUN/imagined"
   for p in "${!trials[@]}"; do
-    "$OPENSORA_VENV/bin/python" "$IMAGINATION/imagine_rollouts.py" --mode policy \
+    CUDA_VISIBLE_DEVICES=$((p % NGPU)) "$OPENSORA_VENV/bin/python" \
+      "$IMAGINATION/imagine_rollouts.py" --mode policy \
       --real "$RUN/real" --wm-ckpt "$WM_CKPT" --ckpt "$BASE_CKPT" --model-cfg "$MODEL_CFG" \
       --out "$RUN/imagined/part_$p" --trials "${trials[$p]}" --reruns "$N" \
       "${start[@]}" --num-envs 10 --seed $((SEED + p)) --no-fused-kernels \
