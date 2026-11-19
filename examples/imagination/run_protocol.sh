@@ -18,8 +18,8 @@
 #   real     the base policy on the imagination states, K reruns
 #   anchors  with ANCHOR_METHOD set, start points shortly before each real failure
 #   imagine  N closed-loop rollouts per state in the world model, PARTS in parallel
-#   judge    Robometer success calls on the imagined rollouts; with JUDGE_HEAD set,
-#            also the DINO success head's calls, which then decide the export
+#   judge    Robometer and DINO success head (JUDGE_HEAD) calls on the imagined
+#            rollouts; the head's calls decide the export, Robometer's with JUDGE_HEAD=
 #   export   per task, the top KEEP judged successes per state, cut at success
 #   sft      demos only, and demos + imagined at 50/50 (equal weight per task)
 #   eval     base, demos, imagined on the test states, 2 reruns
@@ -48,7 +48,9 @@ KEEP=${KEEP:-4}
 ANCHOR_STEP=${ANCHOR_STEP:-0}
 ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = ANCHOR_STEP
 ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-samples 32"
-JUDGE_HEAD=${JUDGE_HEAD:-}        # a classifier/train.py run whose head judges the imagined rollouts; empty = Robometer
+# A classifier/train.py run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
+# = Robometer, as in run dirs from before the head.
+JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
 SEED=${SEED:-0}
 PARTS=${PARTS:-4}
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all

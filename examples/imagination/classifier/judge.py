@@ -21,8 +21,12 @@ ending every 8 steps); ``success_step`` is the last frame of the first of them.
 Evaluation sets, all from the episode table of the training run:
 
 - ``eval`` runs (e.g. ``val_ep1``), against the sim's success;
+- ``real_test_<tag>``: test-split real episodes of each policy, against the sim's
+  success;
 - the replay test: test-split imagined episodes, against the LIBERO replay of their
-  actions. Every imagined test episode counts, also those without a training label;
+  actions. Every imagined test episode counts, also those without a training label.
+  It is reported, not held to the bar: the replay often ends otherwise than the
+  world model's video, so even a perfect judge of the video fails it;
 - ``human_test``: test-split imagined episodes a human labeled, against that label.
   The labeled pool holds only Robometer-vs-replay disagreements, so this set is small
   and hard; it is reported, not held to the bar;
@@ -98,6 +102,15 @@ def main() -> None:
         )
         for tag in sorted({e.tag for e in episodes if e.kind == "eval"})
     }
+    for tag in sorted({e.tag for e in episodes if e.kind == "real"}):
+        sets[f"real_test_{tag}"] = (
+            [
+                e
+                for e in episodes
+                if e.kind == "real" and e.tag == tag and e.split == "test"
+            ],
+            "sim",
+        )
     sets["replay_test"] = (
         [e for e in episodes if e.kind == "imagined" and e.split == "test"],
         "replay",
@@ -185,7 +198,7 @@ def main() -> None:
             "head": rates(pred, ref),
         }
         result["head"]["pass"] = (
-            passes(result["head"]) if reference != "human" else None
+            passes(result["head"]) if reference not in ("human", "replay") else None
         )
         if all(r is not None for r in robometer):
             result["robometer"] = rates(robometer, ref)
