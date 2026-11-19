@@ -25,6 +25,9 @@
 #                  rollouts; the head's calls decide the export, Robometer's with
 #                  JUDGE_HEAD=
 #   export         per task, the top KEEP judged successes per state, cut at success
+#   replay_kept    each kept episode replayed open loop in LIBERO after its real
+#                  source's actions up to the anchor, in at most ENV_BUDGET envs;
+#                  replay_kept/report.json: sim success and failure per task
 #   sft            demos only, and demos + imagined at 50/50 (equal weight per task)
 #   eval           base, demos, imagined on the test states, 2 reruns
 #   monitor        open-loop replay of the validation run, judged on both sides
@@ -58,6 +61,7 @@ JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
 SEED=${SEED:-0}
 PARTS=${PARTS:-4}
 NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
+ENV_BUDGET=${ENV_BUDGET:-60}  # LIBERO envs at once in replay_kept
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
 TEST_TRIALS=${TEST_TRIALS:-}  # test trials per task, empty = all 50
 TEST_RERUNS=${TEST_RERUNS:-2}
@@ -198,6 +202,32 @@ export_kept() {
   for t in "${pids[@]}"; do wait "$t" || return 1; done
 }
 
+replay_kept() {
+  local envs n p pids=() parts=() out=$RUN/replay_kept
+  envs=$($PY -c "import sys; sys.path.insert(0, '$IMAGINATION')
+from common import recorded_layout; print(recorded_layout('$RUN/real')[0])") || return 1
+  n=$((ENV_BUDGET / envs))
+  if [ "$n" -lt 1 ]; then
+    log "Expected ENV_BUDGET at least the real run's $envs envs per batch, got $ENV_BUDGET."
+    return 1
+  fi
+  rm -rf "$out"
+  mkdir -p "$out"
+  for p in $(seq 0 $((n - 1))); do
+    $PY "$IMAGINATION/collect_rollouts.py" --replay-actions "$RUN/imagined/all" \
+      --prefix-real "$RUN/real" --replay-kept "$RUN"/lerobot_imagined/task_* \
+      --model-cfg "$MODEL_CFG" --init-states-dir "$STATES/imagination" \
+      --out "$out/part_$p" --part "$p/$n" --ignore-terminations --seed "$SEED" \
+      > "$out/part_$p.log" 2>&1 &
+    pids+=($!)
+    parts+=("$out/part_$p")
+  done
+  for p in "${pids[@]}"; do wait "$p" || return 1; done
+  $PY "$IMAGINATION/replay_kept.py" --replays "${parts[@]}" \
+    --datasets "$RUN"/lerobot_imagined/task_* --out "$out/report.json" \
+    > "$out/report.log" 2>&1
+}
+
 sft() {  # sft demos|imagined
   local arm=$1 paths=$DEMOS ept=$DEMOS_PER_TASK t datasets=() w weights data
   data=("data.train_data_paths=$DEMOS" "data.episodes_per_task=$DEMOS_PER_TASK")
@@ -265,6 +295,7 @@ stage real real
 stage imagine imagine
 stage judge judge_imagined "$RUN/imagined/all"
 stage export export_kept
+stage replay_kept replay_kept
 stage sft_demos sft demos
 stage sft_imagined sft imagined
 if [ -n "$BASE_EVAL" ]; then

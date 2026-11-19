@@ -64,7 +64,7 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 |---|---|---|
 | `run_protocol.sh` | Runs the whole protocol (see [Protocol](#protocol)) | — |
 | `sample_init_states.py` | Samples and splits new initial states (see [Initial states](#initial-states)) | `.venv` |
-| `collect_rollouts.py` | Rolls a policy out in LIBERO and saves every episode | `.venv` |
+| `collect_rollouts.py` | Rolls a policy out in LIBERO and saves every episode; `--replay-actions` replays stored actions instead, after the real source's actions up to the anchor with `--prefix-real` | `.venv` |
 | `anchor/select.py` | Picks imagination start points shortly before real failures (see [Failure anchors](#failure-anchors)) | `.venv` |
 | `anchor/score.py` | The failure scores `anchor/select.py --method` chooses from | — |
 | `anchor/compare_anchors.py` | Compares the anchors of several `anchor/select.py` outputs (separation AUROC, alarms per task); `--report` writes the rate tables | `.venv` |
@@ -76,6 +76,7 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 | `reward/model.py`, `reward/robometer.py`, `reward/dino.py`, `reward/resnet.py` | The reward model interface and the three models, picked by `--model` through the registry in `reward/__init__.py` | — |
 | `reward/data.py` | The episode table of the trained models: splits by init state and window labels | — |
 | `export_imagined.py` | Writes judged successes (or every rollout, `--all`) as a LeRobot dataset | `.venv` |
+| `replay_kept.py` | Sim success and failure per task of the kept episodes' LIBERO replay (`collect_rollouts.py --prefix-real --replay-kept`) | `.venv` |
 | `wm_fidelity.py` | Compares WM rollouts with real ones: closed-loop SR correlation, open-loop disagreement | `.venv` |
 | `report.py` | Builds the results table and bootstrap intervals from evaluations | `.venv` |
 | `common.py` | Rollout file helpers shared by the scripts above | — |
@@ -118,6 +119,7 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 | `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts, part p on GPU p % `NGPU` | ~18 h |
 | `judge` | Robometer and DINO-head success calls on the imagined rollouts; the head's decide the export (Robometer's with `JUDGE_HEAD=`) | threshold 0.5, 3 scores in a row; Robometer every 8 steps, head clips ending every 8 steps | ~1 h |
 | `export` | One dataset per task: per state, the top 4 judged successes, cut at `success_step` | — | minutes |
+| `replay_kept` | Each kept episode replayed open loop in LIBERO: its real source episode's actions up to the anchor, in the source's batch slot (pixel-exact), then the kept actions; `replay_kept/report.json` has sim success and failure per task. Measured only, the export does not depend on it | at most `ENV_BUDGET` (60) envs at once | ~40 min |
 | `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half | — | ~1.4 h each |
 | `eval_*` | Base and both arms on the 500 test states | 2 reruns, seed 0 | ~1.7 h each |
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
