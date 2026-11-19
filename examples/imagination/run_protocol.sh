@@ -18,7 +18,8 @@
 #   real     the base policy on the imagination states, K reruns
 #   anchors  with ANCHOR_METHOD set, start points shortly before each real failure
 #   imagine  N closed-loop rollouts per state in the world model, PARTS in parallel
-#   judge    Robometer success calls on the imagined rollouts
+#   judge    Robometer success calls on the imagined rollouts; with JUDGE_HEAD set,
+#            also the DINO success head's calls, which then decide the export
 #   export   per task, the top KEEP judged successes per state, cut at success
 #   sft      demos only, and demos + imagined at 50/50 (equal weight per task)
 #   eval     base, demos, imagined on the test states, 2 reruns
@@ -47,6 +48,7 @@ KEEP=${KEEP:-4}
 ANCHOR_STEP=${ANCHOR_STEP:-0}
 ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = ANCHOR_STEP
 ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-samples 32"
+JUDGE_HEAD=${JUDGE_HEAD:-}        # a classifier/train.py run whose head judges the imagined rollouts; empty = Robometer
 SEED=${SEED:-0}
 PARTS=${PARTS:-4}
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
@@ -65,6 +67,7 @@ SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL K N K
   ANCHOR_STEP SEED PARTS TRIALS TEST_TRIALS TEST_RERUNS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
 [ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_ARGS)
+[ -z "$JUDGE_HEAD" ] || SETTINGS+=(JUDGE_HEAD)
 
 IMAGINATION=$REPO/examples/imagination
 PY=$MAIN_VENV/bin/python
@@ -107,6 +110,13 @@ stage() {
 
 judge() {
   "$ROBOMETER_VENV/bin/python" "$IMAGINATION/robometer_judge.py" --rollouts "$1" > "$1.judge.log" 2>&1
+}
+
+judge_imagined() {  # Robometer, plus the success head when JUDGE_HEAD is set
+  judge "$1" || return 1
+  [ -z "$JUDGE_HEAD" ] && return 0
+  $PY -m examples.imagination.classifier.judge_rollouts --head "$JUDGE_HEAD" --rollouts "$1" \
+    > "$1.classifier_judge.log" 2>&1
 }
 
 collect() {  # collect <ckpt> <out> <collect_rollouts args...>
@@ -162,11 +172,12 @@ for p in range(parts):
 }
 
 export_kept() {
-  local t pids=()
+  local t pids=() labels=()
+  [ -n "$JUDGE_HEAD" ] && labels=(--labels "$RUN/imagined/all/classifier_judge.jsonl")
   rm -rf "$RUN/lerobot_imagined"
   for t in $(seq 0 9); do
     $PY "$IMAGINATION/export_imagined.py" --rollouts "$RUN/imagined/all" --task-id "$t" \
-      --keep "$KEEP" --out "$RUN/lerobot_imagined/task_$t" \
+      --keep "$KEEP" --out "$RUN/lerobot_imagined/task_$t" "${labels[@]}" \
       > "$RUN/lerobot_imagined.task_$t.log" 2>&1 &
     pids+=($!)
   done
@@ -237,7 +248,7 @@ report() {
 stage real real
 [ -n "$ANCHOR_METHOD" ] && stage anchors select_anchors
 stage imagine imagine
-stage judge judge "$RUN/imagined/all"
+stage judge judge_imagined "$RUN/imagined/all"
 stage export export_kept
 stage sft_demos sft demos
 stage sft_imagined sft imagined

@@ -1,0 +1,377 @@
+<title>LIBERO Imagination Labels</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+  /* Layout: a lab bench. Player on the left, verdict panel and episode map on the right; stacks on phones. */
+  :root {
+    --bg: #f3f4f1; --panel: #ffffff; --ink: #1c1f1d; --muted: #616a64; --line: #d6dbd6;
+    --accent: #2f5d8a; --accent-ink: #ffffff;
+    --ok: #237a4b; --bad: #b23a2e; --unk: #9a6a12; --focus: #2f5d8a;
+    --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141715; --panel: #1d211f; --ink: #e7ebe8; --muted: #9ba49e; --line: #333a36;
+      --accent: #7fa8d6; --accent-ink: #0d1520; --ok: #4fbf82; --bad: #ec7a6c; --unk: #d8a64a; --focus: #7fa8d6;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141715; --panel: #1d211f; --ink: #e7ebe8; --muted: #9ba49e; --line: #333a36;
+    --accent: #7fa8d6; --accent-ink: #0d1520; --ok: #4fbf82; --bad: #ec7a6c; --unk: #d8a64a; --focus: #7fa8d6;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--font-body); }
+  .wrap { max-width: 1180px; margin: 0 auto; padding-block: 18px 40px;
+          padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+          display: grid; grid-template-columns: minmax(0, 540px) minmax(0, 1fr); gap: 20px; }
+  @media (max-width: 900px) { .wrap { grid-template-columns: minmax(0, 1fr); } }
+  header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0; text-wrap: balance; }
+  .progress { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 220px; }
+  .bar { flex: 1; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .count { font: 500 14px var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+  .notice { grid-column: 1 / -1; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--bad); color: var(--bad); background: var(--panel); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; }
+  .eyebrow { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .instruction { font-size: 18px; font-weight: 600; margin: 4px 0 12px; text-wrap: balance; }
+  .stage { position: relative; width: 100%; max-width: 100%; aspect-ratio: 1; }
+  video { display: block; width: 100%; height: 100%; background: #000; border-radius: 4px; image-rendering: pixelated; }
+  .stage svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .ring-halo { fill: none; stroke: rgba(0, 0, 0, .55); stroke-width: 2.2; }
+  .ring { fill: none; stroke: #ffd21f; stroke-width: 1.1; }
+  .stage.no-ring svg { display: none; }
+  .swatch { display: inline-block; width: 18px; height: 10px; border: 2px solid #ffd21f; border-radius: 50%; vertical-align: -1px; margin-right: 4px; box-shadow: 0 0 0 1px rgba(0,0,0,.4); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+  button { font: inherit; font-size: 14px; padding: 7px 12px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--panel); color: var(--ink); cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.speed[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button.verdict { color: #fff; border: none; font-weight: 600; }
+  button.ok { background: var(--ok); } button.bad { background: var(--bad); } button.unk { background: var(--unk); }
+  :root[data-theme="dark"] button.verdict { color: #101311; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) button.verdict { color: #101311; } }
+  kbd { font: 500 11px var(--font-mono); padding: 1px 5px; border-radius: 4px; border: 1px solid currentColor; opacity: .75; margin-left: 4px; }
+  #frame { font: 500 16px var(--font-mono); font-variant-numeric: tabular-nums; min-width: 9.5em; }
+  #scrub { width: 100%; }
+  .status { font-weight: 600; min-height: 1.5em; }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); } .status.unk { color: var(--unk); }
+  .msg { color: var(--bad); min-height: 1.5em; font-size: 14px; }
+  ul.help { margin: 8px 0 0; padding-left: 18px; color: var(--ink); }
+  ul.help li { margin: 4px 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(36px, 1fr)); gap: 4px; margin-top: 10px; }
+  .cell { height: 28px; border-radius: 4px; border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+          font: 500 11px var(--font-mono); padding: 0; }
+  .cell.ok { background: var(--ok); border-color: var(--ok); color: var(--panel); }
+  .cell.bad { background: var(--bad); border-color: var(--bad); color: var(--panel); }
+  .cell.unk { background: var(--unk); border-color: var(--unk); color: var(--panel); }
+  .cell.current { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .side { display: grid; gap: 16px; align-content: start; min-width: 0; }
+  @media (prefers-reduced-motion: reduce) { .bar > div { transition: none; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>LIBERO imagination labels</h1>
+    <div class="progress"><div class="bar"><div id="bar"></div></div><span class="count" id="count">loading…</span></div>
+  </header>
+  <div class="notice" id="notice" hidden></div>
+
+  <section class="panel" aria-label="Episode player">
+    <div class="eyebrow" id="meta"></div>
+    <p class="instruction" id="instruction"></p>
+    <div class="stage" id="stage">
+      <video id="video" playsinline muted loop preload="auto"></video>
+      <svg viewBox="0 0 256 256" preserveAspectRatio="none" aria-hidden="true">
+        <polygon class="ring-halo" id="ringHalo"></polygon>
+        <polygon class="ring" id="ring"></polygon>
+      </svg>
+    </div>
+    <div class="row">
+      <button id="back10" title="Shift+←">−10</button>
+      <button id="back1" title="←">◀ 1</button>
+      <button id="play" title="Space">Play</button>
+      <button id="fwd1" title="→">1 ▶</button>
+      <button id="fwd10" title="Shift+→">+10</button>
+      <span id="frame" aria-live="off"></span>
+    </div>
+    <div class="row"><input id="scrub" type="range" min="0" max="240" value="0" step="1" aria-label="Frame"></div>
+    <div class="row" id="speeds"><span class="eyebrow">Speed</span></div>
+    <div class="row">
+      <label class="eyebrow" for="speed">Custom</label>
+      <input id="speed" type="range" min="0.1" max="4" step="0.05" value="1">
+      <span class="count" id="speedval">1.00×</span>
+    </div>
+    <div class="row">
+      <label><input id="showRing" type="checkbox" checked> <span class="swatch"></span>Show success region</label><kbd>O</kbd>
+    </div>
+  </section>
+
+  <div class="side">
+    <section class="panel" aria-label="Label">
+      <div class="status" id="status"></div>
+      <div class="row">
+        <button class="verdict ok" id="bS">Success at this frame<kbd>S</kbd></button>
+        <button class="verdict bad" id="bF">Failure<kbd>F</kbd></button>
+        <button class="verdict unk" id="bU">Unclear<kbd>U</kbd></button>
+      </div>
+      <div class="row">
+        <button id="bZ">Clear label<kbd>Z</kbd></button>
+        <button id="bJ">Go to marked frame<kbd>J</kbd></button>
+      </div>
+      <div class="row">
+        <button id="bP">◀ Previous<kbd>P</kbd></button>
+        <button id="bN">Next ▶<kbd>N</kbd></button>
+        <button id="bNU">Next unlabeled<kbd>Enter</kbd></button>
+      </div>
+      <div class="msg" id="msg" role="status"></div>
+    </section>
+
+    <section class="panel" aria-label="How to label">
+      <div class="eyebrow">How to label</div>
+      <ul class="help">
+        <li><b>Success</b>: at some frame the bowl named in the instruction rests on the plate. Pause on the <b>first</b> such frame and press <kbd>S</kbd>.</li>
+        <li><b>Success region</b>: LIBERO counts the bowl as on the plate when it touches the plate, is not below it, and the center of its base is inside the <span class="swatch"></span>yellow ring, within 3 cm of the plate's center. The ring is drawn where the plate starts; if the plate gets pushed, the ring stays behind.</li>
+        <li><b>Failure</b>: that never happens (wrong bowl, dropped, never placed, still held at the end).</li>
+        <li><b>Unclear</b>: the video is too distorted to tell.</li>
+        <li><kbd>Space</kbd> play or pause · <kbd>←</kbd> <kbd>→</kbd> one frame · <kbd>Shift</kbd> + arrow ten frames · <kbd>[</kbd> <kbd>]</kbd> slower or faster · <kbd>Home</kbd> <kbd>End</kbd> first or last frame · <kbd>O</kbd> show or hide the ring.</li>
+        <li>Each label saves at once and the next unlabeled episode opens. You can stop and come back later.</li>
+      </ul>
+    </section>
+
+    <section class="panel" aria-label="Episodes">
+      <div class="eyebrow">Episodes</div>
+      <div class="legend">
+        <span><span class="dot" style="background:var(--ok)"></span>success</span>
+        <span><span class="dot" style="background:var(--bad)"></span>failure</span>
+        <span><span class="dot" style="background:var(--unk)"></span>unclear</span>
+        <span><span class="dot" style="background:var(--line)"></span>not labeled</span>
+      </div>
+      <div class="grid" id="grid"></div>
+    </section>
+  </div>
+</div>
+
+<script>
+const POOL = __POOL__;
+const SPEEDS = [0.1, 0.25, 0.5, 1, 2, 4];
+const CLASS = { success: "ok", failure: "bad", unclear: "unk" };
+const $ = id => document.getElementById(id);
+const video = $("video"), scrub = $("scrub");
+let index = 0, labels = {}, db = null, canWrite = false, saving = false;
+const blobs = new Map();
+
+const docId = key => key.replace(/\//g, "__");
+const entry = () => POOL[index];
+const fps = () => entry().fps;
+const lastFrame = () => entry().num_frames - 1;
+const frameAt = () => Math.min(lastFrame(), Math.floor(video.currentTime * fps() + 1e-3));
+
+function showFrame(k = frameAt()) {
+  $("frame").textContent = `frame ${k} / ${lastFrame()}`;
+  scrub.value = k;
+}
+function seekFrame(k) {
+  k = Math.max(0, Math.min(lastFrame(), k));
+  video.pause();
+  video.currentTime = (k + 0.5) / fps();
+  showFrame(k);
+}
+(function tick() { if (!video.paused) showFrame(); requestAnimationFrame(tick); })();
+
+function setSpeed(s) {
+  s = Math.max(0.1, Math.min(4, s));
+  video.defaultPlaybackRate = s;
+  video.playbackRate = s;
+  $("speed").value = s;
+  $("speedval").textContent = `${s.toFixed(2)}×`;
+  document.querySelectorAll("button.speed").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.s === s)));
+  try { localStorage.setItem("speed", String(s)); } catch (e) {}
+}
+
+function blobUrl(e) {
+  if (!blobs.has(e.key)) {
+    blobs.set(e.key, fetch(e.video).then(r => {
+      if (!r.ok) throw new Error(`Could not load ${e.video} (HTTP ${r.status}).`);
+      return r.blob();
+    }).then(b => URL.createObjectURL(b)));
+  }
+  return blobs.get(e.key);
+}
+
+async function open(i) {
+  index = (i + POOL.length) % POOL.length;
+  const e = entry();
+  $("meta").textContent = `Episode ${index + 1} of ${POOL.length} · task ${e.task_id} · ${e.key}`;
+  $("instruction").textContent = e.task;
+  const pts = e.ring.map(p => p.join(",")).join(" ");
+  $("ring").setAttribute("points", pts);
+  $("ringHalo").setAttribute("points", pts);
+  scrub.max = lastFrame();
+  try { history.replaceState(null, "", `#ep-${index + 1}`); } catch (err) {}
+  render();
+  try {
+    video.src = await blobUrl(e);
+    video.playbackRate = video.defaultPlaybackRate;
+    video.currentTime = 0;
+    video.play().catch(() => {});
+  } catch (err) { say(err.message); }
+  if (POOL[index + 1]) blobUrl(POOL[index + 1]).catch(() => {});
+}
+
+function render() {
+  const done = POOL.filter(e => labels[e.key]).length;
+  $("count").textContent = `${done} / ${POOL.length} labeled`;
+  $("bar").style.width = `${100 * done / POOL.length}%`;
+  const l = labels[entry().key];
+  const st = $("status");
+  st.className = "status " + (l ? CLASS[l.label] : "");
+  st.textContent = !l ? "Not labeled yet"
+    : l.label === "success" ? `Labeled success · first success frame ${l.success_step}`
+    : `Labeled ${l.label}`;
+  $("bJ").disabled = !(l && l.success_step);
+  for (const id of ["bS", "bF", "bU", "bZ"]) $(id).disabled = !canWrite || saving;
+  const grid = $("grid");
+  if (!grid.children.length) {
+    POOL.forEach((e, i) => {
+      const c = document.createElement("button");
+      c.className = "cell"; c.textContent = i + 1; c.title = `${e.key} (task ${e.task_id})`;
+      c.onclick = () => open(i);
+      grid.appendChild(c);
+    });
+  }
+  POOL.forEach((e, i) => {
+    const c = grid.children[i], lab = labels[e.key];
+    c.className = "cell" + (lab ? " " + CLASS[lab.label] : "") + (i === index ? " current" : "");
+    c.setAttribute("aria-label", `Episode ${i + 1}${lab ? ", " + lab.label : ", not labeled"}`);
+  });
+}
+
+function say(text) { $("msg").textContent = text || ""; }
+
+async function label(kind) {
+  if (!canWrite || saving) return;
+  const e = entry();
+  const step = frameAt();
+  if (kind === "success" && step < 1) { say("Pause on the first success frame (not frame 0), then press S."); return; }
+  const ref = db.collection("labels").doc(docId(e.key));
+  saving = true; render();
+  try {
+    if (kind === null) await ref.delete();
+    else await ref.set({ key: e.key, label: kind, success_step: kind === "success" ? step : null, time: new Date().toISOString() });
+    if (kind === null) delete labels[e.key];
+    else labels[e.key] = { label: kind, success_step: kind === "success" ? step : null };
+    say("");
+  } catch (err) {
+    say(err && err.code === "invalid_argument"
+      ? "This account can't save labels here. Open the page signed in as its owner."
+      : `Not saved (${err && err.code || "error"}). Try again in a moment.`);
+    saving = false; render();
+    return;
+  }
+  saving = false;
+  if (kind === null) render(); else nextUnlabeled();
+}
+
+function nextUnlabeled() {
+  for (let d = 1; d <= POOL.length; d++) {
+    const i = (index + d) % POOL.length;
+    if (!labels[POOL[i].key]) { open(i); return; }
+  }
+  render();
+  say(`All ${POOL.length} episodes are labeled. Thank you.`);
+}
+
+function bind() {
+  document.addEventListener("click", e => { if (e.target.tagName === "BUTTON") e.target.blur(); });
+  const on = (id, f) => $(id).onclick = f;
+  on("play", () => video.paused ? video.play() : video.pause());
+  on("back1", () => seekFrame(frameAt() - 1)); on("fwd1", () => seekFrame(frameAt() + 1));
+  on("back10", () => seekFrame(frameAt() - 10)); on("fwd10", () => seekFrame(frameAt() + 10));
+  on("bS", () => label("success")); on("bF", () => label("failure")); on("bU", () => label("unclear"));
+  on("bZ", () => label(null));
+  on("bJ", () => { const l = labels[entry().key]; if (l && l.success_step) seekFrame(l.success_step); });
+  on("bP", () => open(index - 1)); on("bN", () => open(index + 1)); on("bNU", nextUnlabeled);
+  scrub.oninput = () => seekFrame(+scrub.value);
+  $("speed").oninput = e => setSpeed(+e.target.value);
+  const showRing = on => {
+    $("showRing").checked = on;
+    $("stage").classList.toggle("no-ring", !on);
+    try { localStorage.setItem("ring", on ? "1" : "0"); } catch (err) {}
+  };
+  $("showRing").onchange = e => showRing(e.target.checked);
+  let ring0 = true; try { ring0 = localStorage.getItem("ring") !== "0"; } catch (err) {}
+  showRing(ring0);
+  video.onplay = () => $("play").textContent = "Pause";
+  video.onpause = () => { $("play").textContent = "Play"; showFrame(); };
+  video.onseeked = () => showFrame();
+  SPEEDS.forEach(s => {
+    const b = document.createElement("button");
+    b.className = "speed"; b.dataset.s = s; b.textContent = `${s}×`; b.setAttribute("aria-pressed", "false");
+    b.onclick = () => setSpeed(s);
+    $("speeds").appendChild(b);
+  });
+  document.addEventListener("keydown", e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key, step = e.shiftKey ? 10 : 1;
+    const act = {
+      " ": () => video.paused ? video.play() : video.pause(),
+      ArrowLeft: () => seekFrame(frameAt() - step), ArrowRight: () => seekFrame(frameAt() + step),
+      Home: () => seekFrame(0), End: () => seekFrame(lastFrame()),
+      "[": () => setSpeed([...SPEEDS].reverse().find(s => s < video.playbackRate - 1e-6) ?? 0.1),
+      "]": () => setSpeed(SPEEDS.find(s => s > video.playbackRate + 1e-6) ?? 4),
+      s: () => label("success"), f: () => label("failure"), u: () => label("unclear"), z: () => label(null),
+      j: () => $("bJ").click(), n: () => open(index + 1), p: () => open(index - 1), Enter: nextUnlabeled,
+      o: () => $("showRing").click(),
+    }[k.length === 1 ? k.toLowerCase() : k];
+    if (act) { e.preventDefault(); act(); }
+  });
+}
+
+async function connect() {
+  db = await window.claude?.use?.("db") ?? null;
+  if (!db) {
+    $("notice").hidden = false;
+    $("notice").textContent = "Labels can't be saved in this view. Open the page on claude.ai while signed in.";
+    $("count").textContent = "saving unavailable";
+    return;
+  }
+  canWrite = true;
+  const timer = setTimeout(() => say("Saved labels can't be reached yet; new labels still save."), 10000);
+  db.collection("labels").onSnapshot(snap => {
+    if (!snap.metadata.fromCache) { clearTimeout(timer); }
+    const next = {};
+    for (const d of snap.docs) {
+      const v = d.data();
+      if (v && v.key && v.label) next[v.key] = { label: v.label, success_step: v.success_step ?? null };
+    }
+    const first = !Object.keys(labels).length && Object.keys(next).length;
+    labels = next;
+    render();
+    if (first && location.hash === "") {
+      const i = POOL.findIndex(e => !labels[e.key]);
+      if (i >= 0 && i !== index) open(i);
+    }
+  }, err => {
+    clearTimeout(timer);
+    $("notice").hidden = false;
+    $("notice").textContent = `Labels stopped syncing (${err.code}). Reload the page to reconnect.`;
+  });
+  render();
+}
+
+bind();
+let s0 = 1; try { s0 = +(localStorage.getItem("speed") || 1); } catch (e) {}
+setSpeed(s0);
+const fromHash = parseInt((location.hash.match(/^#ep-(\d+)$/) || [])[1], 10);
+open(Number.isFinite(fromHash) ? fromHash - 1 : 0);
+connect();
+</script>
