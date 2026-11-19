@@ -31,7 +31,7 @@
 #   sft            demos only, and demos + imagined at 50/50 (equal weight per task)
 #   eval           base, demos, imagined on the test states, 2 reruns
 #   monitor        open-loop replay of the validation run, judged on both sides
-#   report         report.md / report.json
+#   report         report.md / report.json, with the anchor and replay_kept tables
 #
 # Usage: run_protocol.sh <run_dir>. Settings are the environment variables below;
 # the first run records them in <run_dir>/protocol.json, and a later run with
@@ -284,6 +284,8 @@ monitor() {
 report() {
   local extra=()
   [ -f "$RUN/monitor/fidelity.json" ] && extra=(--fidelity "$RUN/monitor/fidelity.json")
+  [ -f "$RUN/anchors.json" ] && extra+=(--anchors "$RUN/anchors.json")
+  [ -f "$RUN/replay_kept/report.json" ] && extra+=(--replay-kept "$RUN/replay_kept/report.json")
   $PY "$IMAGINATION/report.py" --out "$RUN/report" \
     --arms "Base=$RUN/eval/base" "Demos only=$RUN/eval/demos" "Demos + imagined=$RUN/eval/imagined" \
     --selections "$RUN"/lerobot_imagined/task_* "${extra[@]}" > "$RUN/report.log" 2>&1

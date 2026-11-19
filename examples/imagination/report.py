@@ -18,7 +18,10 @@ Each ``--arms`` entry is ``<name>=<collect_rollouts.py run>``, all on the same s
 and reruns. The report leads with success at any step: the all-task table, then each
 arm listed after ``--reference`` minus it, with a 95% paired bootstrap interval over states, then a
 per-task table; the same follows for success at the last step. ``--selections``
-adds the kept episodes and frames per task of ``export_imagined.py`` datasets, and
+adds the kept episodes and frames per task of ``export_imagined.py`` datasets,
+``--anchors`` the alarm rates of an ``anchor/select.py`` output
+(``anchor/compare_anchors.py``'s rate table), ``--replay-kept`` the sim success and
+failure of the kept episodes' open-loop replay (a ``replay_kept.py`` report), and
 ``--fidelity`` the open-loop table of a ``wm_fidelity.py`` report. Writes
 ``<out>.md`` and ``<out>.json``.
 """
@@ -29,6 +32,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+from anchor.compare_anchors import rate_table
 from common import load_records
 
 from rlinf.utils.logging import get_logger
@@ -44,6 +48,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reference", default="Demos only")
     parser.add_argument("--out", required=True, help="Output path without suffix.")
     parser.add_argument("--selections", nargs="*", default=[])
+    parser.add_argument("--anchors", default=None, help="anchors.json.")
+    parser.add_argument(
+        "--replay-kept", default=None, help="replay_kept.py report.json."
+    )
     parser.add_argument("--fidelity", default=None)
     parser.add_argument("--resamples", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=0)
@@ -149,6 +157,45 @@ def main() -> None:
             ],
         )
         lines.append("")
+
+    if args.anchors:
+        anchors = json.loads(Path(args.anchors).read_text())
+        report["anchors"] = args.anchors
+        lines += ["## Anchor detection", ""]
+        lines += rate_table(anchors)
+        lines += [
+            "",
+            "- An alarm is a predicted failure; TPR: failures alarmed, FPR: successes "
+            "alarmed before their first success.",
+            "",
+        ]
+
+    if args.replay_kept:
+        replay = json.loads(Path(args.replay_kept).read_text())
+        report["replay_kept"] = {"all": replay["all"], "per_task": replay["per_task"]}
+        rows = [("All", replay["all"]), *replay["per_task"].items()]
+        lines += ["## Open-loop check of kept data", ""]
+        lines += table(
+            ["Task", "Kept episodes", "Sim success", "Sim failure"],
+            [
+                [
+                    name,
+                    str(v["kept"]),
+                    f"{v['sim_success']} ({v['sim_success_pct']}%)",
+                    f"{v['sim_failure']} ({v['sim_failure_pct']}%)",
+                ]
+                for name, v in rows
+            ],
+        )
+        everything = replay["all"]
+        lines += [
+            "",
+            f"- Sim success: {replay['sim_success_definition']}.",
+            f"- Replays matching their real source up to the anchor: "
+            f"{everything['prefix_exact']}/{everything['kept']} "
+            f"({everything['anchored']} start after step 0).",
+            "",
+        ]
 
     if args.fidelity:
         open_loop = json.loads(Path(args.fidelity).read_text())["open_loop"]

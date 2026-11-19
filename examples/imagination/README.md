@@ -123,7 +123,7 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 | `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half | — | ~1.4 h each |
 | `eval_*` | Base and both arms on the 500 test states | 2 reruns, seed 0 | ~1.7 h each |
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
-| `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data and disagreement per task | — | minutes |
+| `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data, anchor detection, the kept data's replay, and disagreement per task | — | minutes |
 
 Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_STEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
 A rerun with the same run directory skips finished stages (`<stage>.done`) and refuses changed settings.
