@@ -20,6 +20,7 @@ holding its arrays and its record fields) and ``summary.json`` (success rates an
 """
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -88,3 +89,27 @@ def load_records(run: Path) -> list[dict]:
             f"Expected a finished rollout run with {path}, found none."
         )
     return json.loads(path.read_text())["episodes_list"]
+
+
+def recorded_layout(run: Path) -> tuple[int, int | None]:
+    """``num_envs`` and ``seed`` of a ``collect_rollouts.py`` run.
+
+    Both come from ``summary.json``. For a run whose summary does not record them,
+    ``num_envs`` comes from the "<n> envs per batch" line of its log (``<run>.log`` or
+    ``<run>/*.log``) and the seed is None.
+    """
+    run = Path(run)
+    summary = json.loads((run / "summary.json").read_text())
+    if "num_envs" in summary:
+        return summary["num_envs"], summary.get("seed")
+    logs = [run.parent / f"{run.name}.log", *sorted(run.glob("*.log"))]
+    found = set()
+    for log in filter(Path.is_file, logs):
+        text = log.read_text(errors="replace")
+        found |= {int(n) for n in re.findall(r"(\d+) envs per batch", text)}
+    if len(found) != 1:
+        raise ValueError(
+            f"Expected one 'envs per batch' value in the logs of {run} "
+            f"({', '.join(map(str, logs))}), found {sorted(found) or 'none'}."
+        )
+    return found.pop(), summary.get("seed")
