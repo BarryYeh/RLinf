@@ -26,6 +26,12 @@ Every episode runs to ``max_episode_steps``. ``first_success_step`` marks where 
 would end with ``ignore_terminations: False`` and ``success_at_end`` is its outcome
 with ``True``; ``--ignore-terminations`` sets the env flag itself.
 ``--videos-per-task`` writes that many mp4s per task to ``<out>/videos``.
+
+``--replay-actions <run>`` replays the stored actions of every episode in
+``<run>/episodes`` open loop from the same init state instead of running the policy:
+the replay test for imagined episodes. ``--init-states-dir`` must be the split the
+run started from. ``--part k/n`` takes every n-th job from the k-th, so several
+processes can share one run.
 """
 
 import argparse
@@ -49,7 +55,11 @@ DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ckpt", required=True, help="Policy full_weights.pt.")
+    parser.add_argument(
+        "--ckpt",
+        default=None,
+        help="Policy full_weights.pt; unused with --replay-actions.",
+    )
     parser.add_argument(
         "--model-cfg",
         default=str(DEFAULT_MODEL_CFG),
@@ -85,7 +95,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ignore-terminations", action="store_true")
     parser.add_argument("--videos-per-task", type=int, default=0)
     parser.add_argument("--video-fps", type=int, default=20)
-    return parser.parse_args()
+    parser.add_argument(
+        "--replay-actions",
+        default=None,
+        help="A rollout run whose episodes' actions are replayed instead of the policy.",
+    )
+    parser.add_argument(
+        "--part", default="0/1", help="'k/n': run jobs k, k + n, ... of the list."
+    )
+    args = parser.parse_args()
+    if args.ckpt is None and args.replay_actions is None:
+        parser.error("--ckpt is required unless --replay-actions is given.")
+    return args
+
+
+def replay_jobs(run: Path, max_episode_steps: int) -> list[tuple]:
+    """``(state_id, task_id, trial_id, rerun, actions)`` of every episode in ``run``."""
+    jobs = []
+    for path in sorted((run / "episodes").glob("*.npz")):
+        with np.load(path) as episode:
+            actions = episode["actions"]
+            if len(actions) != max_episode_steps:
+                raise ValueError(
+                    f"Expected {max_episode_steps} actions in {path.name}, got "
+                    f"{len(actions)}; anchored episodes cannot be replayed from reset."
+                )
+            jobs.append(
+                (
+                    int(episode["state_id"]),
+                    int(episode["task_id"]),
+                    int(episode["trial_id"]),
+                    int(episode["rerun"]),
+                    actions.astype(np.float32),
+                )
+            )
+    if not jobs:
+        raise FileNotFoundError(f"Expected episodes in {run / 'episodes'}, found none.")
+    return jobs
 
 
 def build_env(args: argparse.Namespace):
@@ -125,22 +171,34 @@ def main() -> None:
     num_chunks = args.max_episode_steps // num_actions
 
     env = build_env(args)
-    policy = load_policy(args.model_cfg, args.ckpt, num_chunks)
+    replay = args.replay_actions is not None
+    policy = None if replay else load_policy(args.model_cfg, args.ckpt, num_chunks)
 
     bins = np.asarray(env.trial_id_bins)
     trials = parse_ids(args.trials) if args.trials else list(range(bins.max()))
     tasks = parse_ids(args.tasks) if args.tasks else list(range(len(bins)))
     starts = np.concatenate([[0], np.cumsum(bins)[:-1]])
-    jobs = [
-        (int(starts[task] + trial), task, trial, rerun)
-        for rerun in range(args.reruns)
-        for trial in trials
-        for task in tasks
-        if trial < bins[task]
-    ]
+    if replay:
+        jobs = replay_jobs(Path(args.replay_actions), args.max_episode_steps)
+        for state_id, task, trial, _, _ in jobs:
+            if state_id != starts[task] + trial:
+                raise ValueError(
+                    f"Expected state_id {starts[task] + trial} for task {task} trial "
+                    f"{trial} in --init-states-dir, got {state_id}; is it the run's split?"
+                )
+    else:
+        jobs = [
+            (int(starts[task] + trial), task, trial, rerun, None)
+            for rerun in range(args.reruns)
+            for trial in trials
+            for task in tasks
+            if trial < bins[task]
+        ]
+    part, num_parts = (int(x) for x in args.part.split("/"))
+    jobs = jobs[part::num_parts]
     logger.info(
-        f"{len(jobs)} episodes: tasks {tasks} x trials {trials} x "
-        f"{args.reruns} reruns, {args.num_envs} envs per batch"
+        f"{len(jobs)} episodes ({'replay of ' + args.replay_actions if replay else 'policy'}, "
+        f"part {args.part}), {args.num_envs} envs per batch"
     )
 
     records = []
@@ -150,12 +208,20 @@ def main() -> None:
         padded = batch + [batch[0]] * (args.num_envs - len(batch))
         env.is_start = False
         obs, _ = env.reset(reset_state_ids=np.array([job[0] for job in padded]))
-        policy.reset()
+        if replay:
+            stored = np.stack([job[4] for job in padded])  # [B, T, 7]
+        else:
+            policy.reset()
 
         frames = [obs["main_images"].numpy().copy()]
         actions, success = [], []
-        for _ in range(num_chunks):
-            chunk, _ = policy.predict_action_batch(obs)
+        for c in range(num_chunks):
+            if replay:
+                chunk = torch.from_numpy(
+                    stored[:, c * num_actions : (c + 1) * num_actions]
+                )
+            else:
+                chunk, _ = policy.predict_action_batch(obs)
             for i in range(num_actions):
                 step_action = chunk[:, i].numpy()
                 obs, _, terminations, _, infos = env.step(step_action, auto_reset=False)
@@ -170,7 +236,7 @@ def main() -> None:
         frames = np.stack(frames, axis=1)  # [B, T + 1, H, W, 3]
         actions = np.stack(actions, axis=1)  # [B, T, 7]
         success = np.stack(success, axis=1)  # [B, T]
-        for slot, (state_id, task, trial, rerun) in enumerate(batch):
+        for slot, (state_id, task, trial, rerun, _) in enumerate(batch):
             hits = np.flatnonzero(success[slot])
             first = int(hits[0]) + 1 if len(hits) else -1
             record = {
@@ -213,7 +279,9 @@ def main() -> None:
     summary = write_summary(
         out,
         records,
-        ckpt=os.path.abspath(args.ckpt),
+        ckpt=os.path.abspath(args.ckpt) if args.ckpt else None,
+        replay_actions=args.replay_actions,
+        part=args.part,
         model_cfg=os.path.abspath(args.model_cfg),
         init_states_dir=args.init_states_dir,
         trials=trials,
