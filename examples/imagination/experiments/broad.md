@@ -5,7 +5,7 @@ Its runs are under `~/datastorage/runs/imagination/broad/` (a link to `iter2/`);
 
 - **Imagination.** All 10 tasks × 40 training states, 4 closed-loop rollouts per state, with the judge of [targeted imagination](targeted.md).
 - **Broad, episode level.** Keep every judged success, cut at `success_step`; with 4 rollouts per state there is no ranking.
-- **Broad, chunk level.** Every imagined rollout from `imagined_iter2`, sampling only `n4_q30` positives (see [Chunk-level selection](../README.md#chunk-level-selection-simplified-recap)).
+- **Broad, chunk level.** Every imagined rollout from `imagined_iter2`, sampling only `n4_q30` positives: chunks ranked by an n-step advantage on Robometer success scores, by `label_advantages.py` (removed after commit 439a2a8f).
 - **Policy update.** Both arms start from the base policy and mix demos and imagined data at 50/50 per batch, with equal weight per task inside the imagined half (one dataset per task in `data.sampling_weights`).
 - **Monitoring.** Open-loop disagreement for every task, as in [Measuring WM dynamics error](../README.md#measuring-wm-dynamics-error).
 

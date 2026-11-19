@@ -157,7 +157,11 @@ def open_loop(real: Path, replay: Path, psnr_steps: list[int]) -> dict:
     task, sim = np.array(task), np.array(sim)
     real_call = np.array([real_judge[n]["success"] for n in names])
     replay_call = np.array([replay_judge[n]["success"] for n in names])
-    curves = np.stack(curves)
+    # Replays from different anchors differ in length; steps count from the anchor.
+    padded = np.full((len(curves), max(map(len, curves))), np.nan)
+    for i, curve in enumerate(curves):
+        padded[i, : len(curve)] = curve
+    curves = padded
     return {
         **disagreement(sim, real_call, replay_call),
         "per_task": {
@@ -167,7 +171,9 @@ def open_loop(real: Path, replay: Path, psnr_steps: list[int]) -> dict:
             for t in np.unique(task)
         },
         "psnr_by_step": {
-            s: float(curves[:, s].mean()) for s in psnr_steps if s < curves.shape[1]
+            s: float(np.nanmean(curves[:, s]))
+            for s in psnr_steps
+            if s < curves.shape[1]
         },
     }
 

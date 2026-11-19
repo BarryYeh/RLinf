@@ -1,7 +1,7 @@
 # Broad imagination under the protocol (2026-11-10)
 
 This run repeats broad imagination at episode level with `run_protocol.sh`, on the new state split and the 500 test states.
-Its directory is `~/datastorage/runs/imagination/protocol_broad_episode/`, with the settings in `protocol.json` (commit `e4fd25f2`) and the full report in `report.md`.
+Its directory is `~/datastorage/runs/imagination/protocol_episode/`, with the settings in `protocol.json` (commit `e4fd25f2`) and the full report in `report.md`.
 
 - **Settings.** The protocol defaults, except `N=4`: 4 real reruns and 4 imagined rollouts per imagination state, keeping every judged success (`KEEP=4`, so no ranking), anchor step 0.
 - **Data.** Real rollouts succeed in 76.0% of 1,200 episodes, and the judge passes 81.3% of the 1,200 imagined ones. Export keeps 976 episodes.

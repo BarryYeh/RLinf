@@ -1,12 +1,12 @@
 # Imagination SFT on LIBERO-Spatial
 
 This folder holds the loop that improves a Multitask DiT policy with rollouts imagined by the OpenSora world model (WM).
-Each iteration collects real rollouts, imagines more from the same initial states, keeps the imagined rollouts that Robometer scores as successes, and fine-tunes the policy on them.
+Each iteration collects real rollouts, imagines more from the same initial states, keeps the imagined rollouts a reward model judges successes (`reward/`), and fine-tunes the policy on them.
 
 - [Overview](#overview): the loop and the data splits
 - [Components](#components): models, configs, and scripts
 - [Running an experiment](#running-an-experiment): initial states and the protocol
-- [Method](#method): chunk-level selection and how WM and reward errors are measured
+- [Method](#method): failure anchors and how WM and reward errors are measured
 - [Rules](#rules): fixed design decisions, code constraints, and the reporting format
 - [Data and results](#data-and-results): saved datasets and experiment records
 
@@ -30,7 +30,7 @@ flowchart LR
 | 1. Real rollouts | Run the current policy in LIBERO on imagination states (K reruns). Keep successes and failures; save init id, actions, frames, and sim success. Feeds WM fine-tuning and reward calibration. | `collect_rollouts.py` |
 | 2. WM fine-tuning | Fine-tune OpenSora on step-1 rollouts so it matches LIBERO and the current policy (as in WMPO). Measure dynamics error with open-loop replay each iteration. | [RLinf/opensora](https://github.com/RLinf/opensora); monitor: `imagine_rollouts.py --mode replay`, `wm_fidelity.py` |
 | 3. Imagination | From each imagination state's real reset frame, roll the policy N times in the WM (closed loop). Limit the horizon to where the WM stays reliable. | `imagine_rollouts.py` |
-| 4. Score and filter | Robometer success: 3 scored frames in a row (stride 8) with prob > 0.5; then within-group top-k. Empty groups contribute nothing. | `robometer_judge.py`, `export_imagined.py` (`label_advantages.py` for chunk-level) |
+| 4. Score and filter | Success calls of the DINO head (Robometer with `JUDGE_HEAD=`): 3 scores in a row with prob > 0.5; then within-group top-k. Empty groups contribute nothing. | `reward/judge.py`, `export_imagined.py` |
 | 5. Policy SFT | Filtered BC / reward-weighted SFT on kept rollouts, mixed with demos. Repeat from step 1 with the new policy. | `rlinf/workers/sft/fsdp_vla_sft_worker.py`, `examples/sft/config/libero_spatial_sft_multitask_dit.yaml` |
 | Monitor / report | Open-loop disagreement on validation; SR on the 500 test states. | `wm_fidelity.py`, `evaluations/run_eval.sh`, `report.py`; full pass: `run_protocol.sh` |
 
@@ -52,7 +52,6 @@ Three disjoint init-state sets per task, written by `sample_init_states.py` (see
 |---|---|---|
 | Policy: Multitask DiT (LeRobot `MultiTaskDiTPolicy`: CLIP frames + frozen CLIP instruction, DDPM; main camera, 2-frame history, 8-action chunks, no proprio state) | `rlinf/models/embodiment/multitask_dit/` | `examples/embodiment/config/model/multitask_dit.yaml` |
 | Policy SFT (`data.episodes_per_task` subsamples demos; `data.advantage_tag` samples labeled chunks) | `rlinf/workers/sft/fsdp_vla_sft_worker.py` | `examples/sft/config/libero_spatial_sft_multitask_dit.yaml` |
-| Chunk advantages from Robometer scores | `label_advantages.py` | — |
 | Policy eval in LIBERO | `evaluations/run_eval.sh`, `collect_rollouts.py --model-cfg` | `evaluations/libero/libero_spatial_multitask_dit_eval.yaml` |
 | World model: action-conditioned OpenSora, 8 frames per 8-action chunk | `rlinf/envs/sim/world_model/` | `examples/embodiment/config/env/opensora_libero_spatial.yaml` |
 | WM environment | `requirements/install_opensora_conda.sh` | — |
@@ -70,9 +69,13 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 | `anchor/score.py` | The failure scores `anchor/select.py --method` chooses from | — |
 | `anchor/compare_anchors.py` | Compares the anchors of several `anchor/select.py` outputs (separation AUROC, alarms per task) | `.venv` |
 | `imagine_rollouts.py` | Rolls a policy out in the WM (closed loop), or replays real actions in it (open loop) | OpenSora venv |
-| `robometer_judge.py` | Labels real or imagined episodes as successes with Robometer | Robometer venv |
+| `reward/judge.py` | Labels real or imagined episodes as successes with Robometer (`--model robometer`), the DINO head (`--model dino`), or the world model's ResNet reward model (`--model resnet`) | Robometer venv, `.venv`, OpenSora venv |
+| `reward/train.py` | Trains a reward model; `--model dino` caches DINOv3 and CLIP features, then trains the head | `.venv` |
+| `reward/eval.py` | Scores a reward model's TPR and TNR on the evaluation sets | Robometer venv, `.venv`, OpenSora venv |
+| `reward/labels.py` | Human success labels of imagined episodes: pool, success rings, labeling page, import | `.venv` |
+| `reward/model.py`, `reward/robometer.py`, `reward/dino.py`, `reward/resnet.py` | The reward model interface and the three models, picked by `--model` through the registry in `reward/__init__.py` | — |
+| `reward/data.py` | The episode table of the trained models: splits by init state and window labels | — |
 | `export_imagined.py` | Writes judged successes (or every rollout, `--all`) as a LeRobot dataset | `.venv` |
-| `label_advantages.py` | Labels chunk advantages for chunk-level selection | `.venv` |
 | `wm_fidelity.py` | Compares WM rollouts with real ones: closed-loop SR correlation, open-loop disagreement | `.venv` |
 | `report.py` | Builds the results table and bootstrap intervals from evaluations | `.venv` |
 | `common.py` | Rollout file helpers shared by the scripts above | — |
@@ -112,48 +115,18 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 | `real` | Base policy in LIBERO on the imagination states | 4 reruns per state (1,200 episodes) | ~2 h |
 | `anchors` | Only with `ANCHOR_METHOD` set: [failure anchors](#failure-anchors) from the real run | `rnd_oe` recommended; 6-chunk sums, per-step threshold at the 90th percentile, first crossing, 16-step lead | — |
 | `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts | ~18 h |
-| `judge` | Robometer success calls on the imagined rollouts | threshold 0.5, 3 frames in a row, stride 8 | ~1 h |
+| `judge` | Robometer and DINO-head success calls on the imagined rollouts; the head's decide the export (Robometer's with `JUDGE_HEAD=`) | threshold 0.5, 3 scores in a row; Robometer every 8 steps, head clips ending every 8 steps | ~1 h |
 | `export` | One dataset per task: per state, the top 4 judged successes, cut at `success_step` | — | minutes |
 | `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half | — | ~1.4 h each |
 | `eval_*` | Base and both arms on the 500 test states | 2 reruns, seed 0 | ~1.7 h each |
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
 | `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data and disagreement per task | — | minutes |
 
-Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_STEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `SEED`, checkpoints, and paths; see the script header).
+Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_STEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
 A rerun with the same run directory skips finished stages (`<stage>.done`) and refuses changed settings.
 `BASE_EVAL` reuses a finished test evaluation of the base policy instead of rerunning it.
 
 ## Method
-
-### Chunk-level selection (simplified RECAP)
-
-Instead of keeping whole successful episodes, keep the 8-action chunks with a high advantage from every rollout, successes and failures alike, and train on them with filtered BC.
-Robometer stands in for both the reward and the value model, so nothing is trained.
-
-- **Truncation.** Each rollout ends at its Robometer success window (`success_step`); a failure keeps all 240 steps.
-  Without this, about two-thirds of the picks are post-success motion, because Robometer's score peaks just after the bowl lands.
-  Robometer is causal (frame and score tokens interleave in a causal decoder), so truncating changes no earlier score.
-- **Return.** With \(p_j\) the success probability at frame \(j\) (step \(8j\)), set to 1 from the success window on and repeated past the episode end, chunk \(c\) (steps \(8c\) to \(8c+7\)) gets \(G_c = p_{c+1} + \dots + p_{c+4}\), the next 32 steps.
-- **Advantage and selection.** \(A_c = G_c - b\), where \(b\) is the mean \(G\) over the task's chunks; the top 30% of each task's chunks are positive.
-- **Training.** `data.advantage_tag` samples only positive frames of a dataset; the other frames remain as history.
-
-Example: two task-1 chunks, with \(b = 1.0\) and a task-1 cut at \(A \ge 0.5\).
-
-| Chunk | \(p_{c+1}, \dots, p_{c+4}\) | \(G_c\) | \(A_c\) | Kept |
-|---|---|---|---|---|
-| Rollout A, chunk 8 (succeeds at frame 12) | 0.2, 0.4, 0.6, 1 | 2.2 | +1.2 | yes |
-| Rollout B, chunk 8 (fails) | 0.0, 0.1, 0.1, 0.2 | 0.4 | −0.6 | no |
-
-On the 400 real rollouts of trials 0–9, this keeps 1,844 of 6,144 chunks, and 73.0% of those come from episodes the simulator calls successes (61.3% of all chunks do).
-About 70% fall in the last 32 steps before success.
-
-```bash
-python examples/imagination/export_imagined.py --rollouts <dir> --labels <task_k.jsonl> \
-  --out <truncated>/task_k --all                      # one dataset per task
-python examples/imagination/label_advantages.py --datasets <truncated>/task_* --tag n4_q30
-```
-
-`label_advantages.py` writes `meta/advantages_<tag>.parquet` and `.json` (settings and per-task baseline, threshold, and counts) into each dataset, so a different cut never rewrites the data.
 
 ### Failure anchors
 

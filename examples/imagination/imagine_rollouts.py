@@ -26,7 +26,8 @@ output) each state instead has a list of start points, each a real rerun and its
 anchor step, and imagined rerun ``k`` starts from point ``k`` modulo their number.
 ``--mode replay`` feeds each real episode's actions from the anchor on to the world
 model open loop, starting from that episode's own frame; it measures the dynamics
-without the policy reacting to generated frames.
+without the policy reacting to generated frames. With ``--anchors`` it replays each
+failed episode from its own anchor, and ``--reruns`` is unused.
 
 Each episode is written to ``<out>/episodes/state_<id>_rerun_<k>.npz`` with the
 generated frames (the initial frame plus one per step), the actions, the world
@@ -110,8 +111,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--anchors",
         default=None,
-        help="anchor/select.py output with per-state start points (policy mode); "
-        "replaces --anchor-step.",
+        help="anchor/select.py output: per-state start points (policy mode), or "
+        "the failed episodes' anchors (replay mode); replaces --anchor-step.",
     )
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--max-episode-steps", type=int, default=240)
@@ -137,6 +138,17 @@ def load_anchors(path: str, states: list[int]) -> dict[int, list[tuple[int, int]
         )
     return {
         s: [(e["rerun"], e["anchor_step"]) for e in sources[str(s)]] for s in states
+    }
+
+
+def load_episode_anchors(path: str, states: set[int]) -> dict[tuple[int, int], int]:
+    """Each anchored (failed) episode of ``states`` in ``path``, as
+    ``(state_id, rerun)``, and its anchor step."""
+    rows = json.loads(Path(path).read_text())["episodes"]
+    return {
+        (r["state_id"], r["rerun"]): r["anchor_step"]
+        for r in rows
+        if r["anchor_step"] is not None and r["state_id"] in states
     }
 
 
@@ -204,10 +216,10 @@ def main() -> None:
     args = parse_args()
     if args.mode == "policy" and args.ckpt is None:
         raise ValueError("Expected --ckpt in policy mode, got none.")
-    if args.anchors and (args.mode != "policy" or args.anchor_step):
+    if args.anchors and args.anchor_step:
         raise ValueError(
-            f"Expected --anchors in policy mode with --anchor-step 0, got mode "
-            f"{args.mode} and --anchor-step {args.anchor_step}."
+            f"Expected --anchors with --anchor-step 0, got --anchor-step "
+            f"{args.anchor_step}."
         )
     if args.max_episode_steps % CHUNK != 0:
         raise ValueError(
@@ -230,9 +242,13 @@ def main() -> None:
     states = sorted(meta)
     jobs = [(s, k) for k in range(args.reruns) for s in states]
     # Each job's (real rerun, anchor step): with --anchors the state's start points
-    # in turn, else policy episodes start from rerun 0 and replays from their own
-    # episode.
-    if args.anchors:
+    # in turn, or in replay mode each failed episode at its anchor; else policy
+    # episodes start from rerun 0 and replays from their own episode.
+    if args.anchors and args.mode == "replay":
+        anchored = load_episode_anchors(args.anchors, set(states))
+        jobs = sorted(anchored)
+        start = {job: (job[1], anchored[job]) for job in jobs}
+    elif args.anchors:
         points = load_anchors(args.anchors, states)
         start = {(s, k): points[s][k % len(points[s])] for s, k in jobs}
     else:
@@ -293,13 +309,19 @@ def main() -> None:
         # its earliest-anchored episode does.
         num_chunks = (args.max_episode_steps - start[batch[0]][1]) // CHUNK
         if policy is None:
-            real_actions = []
-            for job in padded:
+            # A later-anchored episode runs out of real actions before the batch
+            # ends; zeros fill the rest, and those steps are cut when it is saved.
+            real_actions = None
+            for slot, job in enumerate(padded):
                 rerun, anchor = start[job]
                 name = episode_name(job[0], rerun)
                 with np.load(real / "episodes" / f"{name}.npz") as ep:
-                    real_actions.append(ep["actions"][anchor:])
-            real_actions = np.stack(real_actions).astype(np.float32)
+                    taken = ep["actions"][anchor:]
+                if real_actions is None:
+                    real_actions = np.zeros(
+                        (len(padded), num_chunks * CHUNK, taken.shape[1]), np.float32
+                    )
+                real_actions[slot, : len(taken)] = taken
         obs, _ = env.reset(
             episode_indices=np.array(
                 [dataset_index[(job[0], start[job][0])] for job in padded]

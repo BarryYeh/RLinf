@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DINO reward classifier: success/failure of real and imagined LIBERO episodes.
+"""The episode table's former home; the reward models live in ``reward/``.
 
-Run the modules from the repository root with ``python -m``, for example
-``python -m examples.imagination.classifier.train``.
+``robometer_ft/`` still imports ``classifier.data`` while its fine-tune runs; this
+package goes once ``robometer_ft/`` moves into ``reward/``.
 """

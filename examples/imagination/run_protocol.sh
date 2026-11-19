@@ -48,7 +48,7 @@ KEEP=${KEEP:-4}
 ANCHOR_STEP=${ANCHOR_STEP:-0}
 ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = ANCHOR_STEP
 ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-samples 32"
-# A classifier/train.py run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
+# A reward/train.py dino run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
 # = Robometer, as in run dirs from before the head.
 JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
 SEED=${SEED:-0}
@@ -111,14 +111,15 @@ stage() {
 }
 
 judge() {
-  "$ROBOMETER_VENV/bin/python" "$IMAGINATION/robometer_judge.py" --rollouts "$1" > "$1.judge.log" 2>&1
+  "$ROBOMETER_VENV/bin/python" -m examples.imagination.reward.judge --model robometer \
+    --rollouts "$1" > "$1.judge.log" 2>&1
 }
 
 judge_imagined() {  # Robometer, plus the success head when JUDGE_HEAD is set
   judge "$1" || return 1
   [ -z "$JUDGE_HEAD" ] && return 0
-  $PY -m examples.imagination.classifier.judge_rollouts --head "$JUDGE_HEAD" --rollouts "$1" \
-    > "$1.classifier_judge.log" 2>&1
+  $PY -m examples.imagination.reward.judge --model dino --weights "$JUDGE_HEAD" \
+    --rollouts "$1" > "$1.dino_judge.log" 2>&1
 }
 
 collect() {  # collect <ckpt> <out> <collect_rollouts args...>
@@ -175,7 +176,7 @@ for p in range(parts):
 
 export_kept() {
   local t pids=() labels=()
-  [ -n "$JUDGE_HEAD" ] && labels=(--labels "$RUN/imagined/all/classifier_judge.jsonl")
+  [ -n "$JUDGE_HEAD" ] && labels=(--labels "$RUN/imagined/all/dino_judge.jsonl")
   rm -rf "$RUN/lerobot_imagined"
   for t in $(seq 0 9); do
     $PY "$IMAGINATION/export_imagined.py" --rollouts "$RUN/imagined/all" --task-id "$t" \

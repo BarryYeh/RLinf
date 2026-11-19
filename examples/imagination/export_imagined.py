@@ -17,7 +17,8 @@
 ``--rollouts`` holds ``episodes/*.npz`` from ``imagine_rollouts.py`` or
 ``collect_rollouts.py``. ``--labels`` is a JSONL file with one row per episode
 (``episode``, ``state_id``, ``task``, ``success``, ``success_step``, and optionally
-``mean_score``); by default it is the ``robometer_judge.py`` output in ``--rollouts``,
+``mean_score``), as ``reward/judge.py`` writes it; by default Robometer's
+(``robometer_judge.jsonl``) in ``--rollouts``,
 and ``--task-id`` keeps one task's rows.
 Of each state's successful rollouts, the ``--keep`` with the highest ``mean_score``
 are kept (rows without one keep their file order), each cut at its ``success_step``:
