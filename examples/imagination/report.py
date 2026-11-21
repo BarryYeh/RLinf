@@ -46,11 +46,22 @@ METRICS = {"success": "Success at any step"}
 
 
 def load_seeds(run: Path) -> dict[int, list[dict]]:
-    """Records per test seed of one model's test eval ``run``."""
+    """Records per test seed of one model's test eval ``run``.
+
+    A record without ``seed`` comes from a single-seed run that keeps its seed in
+    ``summary.json``, as the evaluations written before episodes were keyed by seed.
+    """
     seeds = defaultdict(list)
     for path in sorted(p for p in run.glob("seed_*") if p.is_dir()):
+        run_seed = json.loads((path / "summary.json").read_text()).get("seed")
         for r in load_records(path):
-            seeds[r["seed"]].append(r)
+            seed = r.get("seed", run_seed)
+            if seed is None:
+                raise ValueError(
+                    f"Expected a seed in each record or in {path}/summary.json, "
+                    "found neither."
+                )
+            seeds[seed].append(r)
     for seed, rows in seeds.items():
         ids = [r["state_id"] for r in rows]
         if len(ids) != len(set(ids)):
