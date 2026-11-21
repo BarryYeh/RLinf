@@ -42,7 +42,7 @@ Three disjoint init-state sets per task, written by `sample_init_states.py` (see
 |---|---|---|---|---|---|---|
 | Imagination | Train | 30 | 300 | New samples, `pool[10:40]` | Real rollouts, WM fine-tuning, closed-loop imagination, curated SFT data | Reported test SR |
 | Validation | Eval / monitor | 10 | 100 | New samples, `pool[0:10]` | Judge calibration, open-loop WM fidelity, checkpoint or threshold choices | Imagination, reported test SR |
-| Test | Test | 50 | 500 | LIBERO benchmark | Reported SR (2 reruns → 100 episodes / task, 1,000 total) | Real rollouts, imagination, any tuning |
+| Test | Test | 50 | 500 | LIBERO benchmark | Reported SR (test seeds 0, 1, 42 → 150 episodes / task per model) | Real rollouts, imagination, any tuning |
 
 ## Components
 
@@ -120,8 +120,8 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 | `judge` | Robometer and DINO-head success calls on the imagined rollouts; the head's decide the export (Robometer's with `JUDGE_HEAD=`) | threshold 0.5, 3 scores in a row; Robometer every 8 steps, head clips ending every 8 steps | ~1 h |
 | `export` | One dataset per task: per state, the top 4 judged successes, cut at `success_step` | — | minutes |
 | `replay_kept` | Each kept episode replayed open loop in LIBERO: its real source episode's actions up to the anchor, in the source's batch slot (pixel-exact), then the kept actions; `replay_kept/report.json` has sim success and failure per task. Measured only, the export does not depend on it | at most `ENV_BUDGET` (60) envs at once | ~40 min |
-| `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half | — | ~1.4 h each |
-| `eval_*` | Base and both arms on the 500 test states | 2 reruns, seed 0 | ~1.7 h each |
+| `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half; one run per SFT seed into `sft/<arm>/seed_<t>/` | `SFT_SEEDS` 1000,42,1001 (`actor.seed`) | ~1.7 h per run |
+| `eval_*` | Base and every SFT run on the 500 test states, one pass per test seed into `eval/base/seed_<s>/` and `eval/<arm>/train_<t>/seed_<s>/` | `TEST_SEEDS` 0,1,42 | ~40 min per pass |
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
 | `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data, anchor detection, the kept data's replay, and disagreement per task | — | minutes |
 
@@ -221,7 +221,8 @@ Ask the project owner before changing any of these.
 - **State split.** Imagination / validation / test as in [Data splits](#data-splits); never roll out, imagine, or tune on test.
 - **Task coverage.** Imagine and curate data from every task.
   Each task's open-loop disagreement rate is monitored, not used to choose which tasks to imagine.
-- **Evaluation.** Report SR on the 500 test states, with 2 reruns per state (100 episodes per task, 1,000 in total).
+- **Evaluation.** Report SR on the 500 test states, one rollout per state for each of the test seeds 0, 1, 42 (150 episodes per task per model). A test seed sets the LIBERO env seeds and the policy's sampling noise.
+- **Training seeds.** Train each SFT arm with the SFT seeds 1000, 42, 1001 (`actor.seed`) on the same data, and evaluate every run on all test seeds.
 - **Filtering.** An absolute success floor, then within-group top-k: 8 imagined rollouts per state, keeping the 4 judged successes with the highest mean score.
   Never rank alone, because the best of an all-failure group is still a failure.
   The floor is Robometer alone, with the judge settings of [targeted imagination](experiments/targeted.md), not recalibrated.
@@ -244,14 +245,14 @@ Ask the project owner before changing any of these.
 
 Every results section leads with one comparison table in this format:
 
-| Test SR (2 reruns, 100 episodes per task) | Base | Demos only | Demos + imagined | Oracle (demos + real successes) |
+| Test SR (3 test seeds, 150 episodes per task per model) | Base | Demos only | Demos + imagined | Oracle (demos + real successes) |
 |---|---|---|---|---|
 | **All 10** | **x%** | **x%** | **x%** | **x%** |
 
-- **Header cell.** The evaluation setting: reruns and episodes per task.
+- **Header cell.** The evaluation setting: seeds and episodes per task.
 - **Columns.** Base and Demos only first, then one column per data arm, named by its training data.
 - **Rows.** The tasks that received extra data, the remaining tasks, then all 10 in bold. A group's SR is the mean of its tasks' SRs, to one decimal. When every task received data, keep only the all-10 row.
-- **Below the table.** Each arm minus demos only, with 95% paired bootstrap intervals over states. A per-task table, if any, comes after.
+- **Below the table.** Each arm's SR per SFT seed and per test seed, then each arm minus demos only, with 95% paired bootstrap intervals over states (a state's SR is its mean over all of the arm's episodes). A per-task table, if any, comes after. Report success at any step only.
 
 ## Data and results
 

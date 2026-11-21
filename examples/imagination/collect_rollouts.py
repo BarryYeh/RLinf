@@ -109,8 +109,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--reruns",
         type=int,
-        default=2,
-        help="Rollouts per state; test evaluation uses 2.",
+        default=1,
+        help="Rollouts per state from this seed; test evaluation runs 1 per seed.",
     )
     parser.add_argument(
         "--num-envs",

@@ -28,8 +28,10 @@
 #   replay_kept    each kept episode replayed open loop in LIBERO after its real
 #                  source's actions up to the anchor, in at most ENV_BUDGET envs;
 #                  replay_kept/report.json: sim success and failure per task
-#   sft            demos only, and demos + imagined at 50/50 (equal weight per task)
-#   eval           base, demos, imagined on the test states, 2 reruns
+#   sft            demos only, and demos + imagined at 50/50 (equal weight per task),
+#                  one run per SFT_SEEDS seed
+#   eval           base, and each SFT run of demos and imagined, on the test states,
+#                  one pass per TEST_SEEDS seed
 #   monitor        open-loop replay of the validation run, judged on both sides
 #   report         report.md / report.json, with the anchor and replay_kept tables
 #
@@ -64,7 +66,8 @@ NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
 ENV_BUDGET=${ENV_BUDGET:-60}  # LIBERO envs at once in replay_kept
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
 TEST_TRIALS=${TEST_TRIALS:-}  # test trials per task, empty = all 50
-TEST_RERUNS=${TEST_RERUNS:-2}
+TEST_SEEDS=${TEST_SEEDS:-0,1,42}  # test seeds, one rollout per test state each
+SFT_SEEDS=${SFT_SEEDS:-1000,42,1001}  # actor.seed of each SFT run per arm
 SFT_STEPS=${SFT_STEPS:-10000}
 MONITOR=${MONITOR:-1}
 BASE_EVAL=${BASE_EVAL:-}      # a finished test eval of BASE_CKPT to reuse, empty = run it
@@ -75,7 +78,7 @@ export HF_HOME=${HF_HOME:-$DS/cache/huggingface}
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$REPO
 CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
 SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL K N KEEP
-  ANCHOR_STEP SEED PARTS TRIALS TEST_TRIALS TEST_RERUNS SFT_STEPS MONITOR BASE_EVAL)
+  ANCHOR_STEP SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
 [ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_ARGS)
 [ -z "$JUDGE_HEAD" ] || SETTINGS+=(JUDGE_HEAD)
@@ -135,12 +138,12 @@ collect() {  # collect <ckpt> <out> <collect_rollouts args...>
   local ckpt=$1 out=$2
   shift 2
   $PY "$IMAGINATION/collect_rollouts.py" --ckpt "$ckpt" --model-cfg "$MODEL_CFG" \
-    --out "$out" --ignore-terminations --seed "$SEED" "$@" > "$out.log" 2>&1
+    --out "$out" --ignore-terminations "$@" > "$out.log" 2>&1
 }
 
 real() {
   collect "$BASE_CKPT" "$RUN/real" --init-states-dir "$STATES/imagination" \
-    --reruns "$K" ${TRIALS:+--trials "$TRIALS"}
+    --seed "$SEED" --reruns "$K" ${TRIALS:+--trials "$TRIALS"}
 }
 
 select_anchors() {
@@ -228,8 +231,8 @@ from common import recorded_layout; print(recorded_layout('$RUN/real')[0])") || 
     > "$out/report.log" 2>&1
 }
 
-sft() {  # sft demos|imagined
-  local arm=$1 paths=$DEMOS ept=$DEMOS_PER_TASK t datasets=() w weights data
+sft() {  # sft demos|imagined: <RUN>/sft/<arm>/seed_<t> per SFT seed
+  local arm=$1 paths=$DEMOS ept=$DEMOS_PER_TASK t datasets=() w weights data out
   data=("data.train_data_paths=$DEMOS" "data.episodes_per_task=$DEMOS_PER_TASK")
   if [ "$arm" = imagined ]; then
     # Tasks without a kept episode get no dataset; the others share half the batch.
@@ -243,27 +246,43 @@ sft() {  # sft demos|imagined
     data=("data.train_data_paths=[$paths]" "data.episodes_per_task=[$ept]"
       "data.sampling_weights=[$weights]")
   fi
-  mkdir -p "$RUN/sft/$arm"
-  echo "${data[*]}" > "$RUN/sft/$arm.log"
-  EMBODIED_PATH=$REPO/examples/sft REPO_PATH=$REPO $PY examples/sft/train_vla_sft.py \
-    --config-path "$REPO/examples/sft/config/" --config-name libero_spatial_sft_multitask_dit \
-    runner.logger.log_path="$RUN/sft/$arm" runner.logger.experiment_name="$arm" \
-    runner.max_steps="$SFT_STEPS" runner.save_interval="$SFT_STEPS" \
-    actor.micro_batch_size=64 actor.global_batch_size=256 \
-    actor.model.model_path="$BASE_CKPT" \
-    actor.optim.lr=1.0e-4 actor.optim.lr_warmup_steps=500 \
-    actor.optim.total_training_steps="$SFT_STEPS" \
-    "${data[@]}" data.cache_dir="$CACHE_DIR" \
-    >> "$RUN/sft/$arm.log" 2>&1
+  for t in ${SFT_SEEDS//,/ }; do
+    out=$RUN/sft/$arm/seed_$t
+    [ -f "$(sft_ckpt "$arm" "$t")" ] && continue
+    mkdir -p "$out"
+    echo "${data[*]}" > "$out.log"
+    EMBODIED_PATH=$REPO/examples/sft REPO_PATH=$REPO $PY examples/sft/train_vla_sft.py \
+      --config-path "$REPO/examples/sft/config/" --config-name libero_spatial_sft_multitask_dit \
+      runner.logger.log_path="$out" runner.logger.experiment_name="$arm" \
+      runner.max_steps="$SFT_STEPS" runner.save_interval="$SFT_STEPS" \
+      actor.seed="$t" actor.micro_batch_size=64 actor.global_batch_size=256 \
+      actor.model.model_path="$BASE_CKPT" \
+      actor.optim.lr=1.0e-4 actor.optim.lr_warmup_steps=500 \
+      actor.optim.total_training_steps="$SFT_STEPS" \
+      "${data[@]}" data.cache_dir="$CACHE_DIR" \
+      >> "$out.log" 2>&1 || return 1
+  done
 }
 
-sft_ckpt() {
-  echo "$RUN/sft/$1/$1/checkpoints/global_step_$SFT_STEPS/actor/model_state_dict/full_weights.pt"
+sft_ckpt() {  # sft_ckpt <arm> <seed>
+  echo "$RUN/sft/$1/seed_$2/$1/checkpoints/global_step_$SFT_STEPS/actor/model_state_dict/full_weights.pt"
 }
 
-test_eval() {  # test_eval <name> <ckpt>
-  mkdir -p "$RUN/eval"
-  collect "$2" "$RUN/eval/$1" --reruns "$TEST_RERUNS" ${TEST_TRIALS:+--trials "$TEST_TRIALS"}
+eval_arm() {  # eval_arm <arm>: <RUN>/eval/<arm>/train_<t> per SFT seed
+  local t
+  for t in ${SFT_SEEDS//,/ }; do
+    test_eval "$1/train_$t" "$(sft_ckpt "$1" "$t")" || return 1
+  done
+}
+
+test_eval() {  # test_eval <name> <ckpt>: <RUN>/eval/<name>/seed_<s> per test seed
+  local s out=$RUN/eval/$1
+  mkdir -p "$out"
+  for s in ${TEST_SEEDS//,/ }; do
+    [ -f "$out/seed_$s/summary.json" ] && continue
+    collect "$2" "$out/seed_$s" --seed "$s" --reruns 1 ${TEST_TRIALS:+--trials "$TEST_TRIALS"} \
+      || return 1
+  done
 }
 
 monitor() {
@@ -305,8 +324,8 @@ if [ -n "$BASE_EVAL" ]; then
 else
   stage eval_base test_eval base "$BASE_CKPT"
 fi
-stage eval_demos test_eval demos "$(sft_ckpt demos)"
-stage eval_imagined test_eval imagined "$(sft_ckpt imagined)"
+stage eval_demos eval_arm demos
+stage eval_imagined eval_arm imagined
 [ "$MONITOR" = 1 ] && stage monitor monitor
 stage report report
 log "protocol finished: $RUN/report.md"

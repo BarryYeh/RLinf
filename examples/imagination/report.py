@@ -14,10 +14,13 @@
 
 """Compare policy evaluations in the README's reporting format.
 
-Each ``--arms`` entry is ``<name>=<collect_rollouts.py run>``, all on the same states
-and reruns. The report leads with success at any step: the all-task table, then each
-arm listed after ``--reference`` minus it, with a 95% paired bootstrap interval over states, then a
-per-task table; the same follows for success at the last step. ``--selections``
+Each ``--arms`` entry is ``<name>=<test eval dir>``, a ``run_protocol.sh`` test eval
+holding one ``collect_rollouts.py`` run per test seed in ``seed_<s>/``, or one such
+eval per SFT seed in ``train_<t>/``; all arms share the states and test seeds. A
+state's success rate is its mean over all of its arm's episodes. The report gives
+success at any step: the all-task table, each arm's SR per SFT seed and per test
+seed, then each arm listed after ``--reference`` minus it, with a 95% paired bootstrap
+interval over states, then a per-task table. ``--selections``
 adds the kept episodes and frames per task of ``export_imagined.py`` datasets,
 ``--anchors`` the alarm rates of an ``anchor/select.py`` output
 (``anchor/compare_anchors.py``'s rate table), ``--replay-kept`` the sim success and
@@ -39,7 +42,52 @@ from rlinf.utils.logging import get_logger
 
 logger = get_logger()
 
-METRICS = {"success": "Success at any step", "success_at_end": "Success at step 240"}
+METRICS = {"success": "Success at any step"}
+
+
+def load_seeds(run: Path) -> dict[int, list[dict]]:
+    """Records per test seed of one model's test eval ``run``."""
+    seeds = {}
+    for path in sorted(p for p in run.glob("seed_*") if p.is_dir()):
+        seed = json.loads((path / "summary.json").read_text())["seed"]
+        rows = load_records(path)
+        ids = [r["state_id"] for r in rows]
+        if len(ids) != len(set(ids)):
+            raise ValueError(
+                f"Expected one episode per state in {path}, found {len(ids)} episodes "
+                f"on {len(set(ids))} states."
+            )
+        seeds[seed] = rows
+    if not seeds:
+        raise FileNotFoundError(f"Expected seed_<s> evaluations in {run}, found none.")
+    return seeds
+
+
+def load_arm(run: Path) -> dict[tuple[int | None, int], list[dict]]:
+    """Records per (SFT seed, test seed) of ``run``; the SFT seed is None without ``train_<t>/``."""
+    models = sorted(
+        (p for p in run.glob("train_*") if p.is_dir()),
+        key=lambda p: int(p.name.split("_", 1)[1]),
+    )
+    if not models:
+        return {(None, s): rows for s, rows in load_seeds(run).items()}
+    return {
+        (int(m.name.split("_", 1)[1]), s): rows
+        for m in models
+        for s, rows in load_seeds(m).items()
+    }
+
+
+def success_rate(rows: list[dict], metric: str, tasks: list[int]) -> float:
+    """Mean of the per-task success rates, in percent."""
+    return float(
+        np.mean(
+            [
+                100 * np.mean([r[metric] for r in rows if r["task_id"] == t])
+                for t in tasks
+            ]
+        )
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,7 +132,24 @@ def main() -> None:
         raise ValueError(
             f"Expected --reference among {list(arms)}, got {args.reference}."
         )
-    records = {name: load_records(Path(run)) for name, run in arms.items()}
+    by_seed = {name: load_arm(Path(run)) for name, run in arms.items()}
+    seeds = sorted({s for _, s in by_seed[args.reference]})
+    for name, runs in by_seed.items():
+        for train in {t for t, _ in runs}:
+            found = sorted(s for t, s in runs if t == train)
+            if found != seeds:
+                raise ValueError(
+                    f"Expected arm {name} (SFT seed {train}) on test seeds {seeds}, "
+                    f"got {found}."
+                )
+    records = {
+        name: [r for rows in runs.values() for r in rows]
+        for name, runs in by_seed.items()
+    }
+    train_seeds = {
+        name: sorted({t for t, _ in runs if t is not None})
+        for name, runs in by_seed.items()
+    }
     task_of = {r["state_id"]: r["task_id"] for r in next(iter(records.values()))}
     task_index = {r["task"]: r["task_id"] for r in next(iter(records.values()))}
     states = sorted(task_of)
@@ -92,11 +157,16 @@ def main() -> None:
         if sorted({r["state_id"] for r in rows}) != states:
             raise ValueError(f"Expected arm {name} on the same states as the others.")
     tasks = sorted(set(task_of.values()))
-    reruns = max(r["rerun"] for r in records[args.reference]) + 1
-    per_task_episodes = len(records[args.reference]) // len(tasks)
-    title = f"Test SR ({reruns} reruns, {per_task_episodes} episodes per task)"
+    per_task_episodes = len(states) * len(seeds) // len(tasks)
+    title = f"Test SR ({len(seeds)} test seeds, {per_task_episodes} episodes per task per model)"
 
-    report, lines = {"arms": arms, "reference": args.reference}, []
+    report = {
+        "arms": arms,
+        "reference": args.reference,
+        "test_seeds": seeds,
+        "sft_seeds": train_seeds,
+    }
+    lines = []
     for metric, label in METRICS.items():
         rates = {
             name: np.array(list(state_rates(rows, metric).values()))
@@ -117,8 +187,30 @@ def main() -> None:
             diff = 100 * (r - rates[args.reference])
             low, high = bootstrap(diff, args.resamples, args.seed)
             deltas[name] = {"mean": float(diff.mean()), "ci95": [low, high]}
+        per_seed = {
+            name: {
+                "sft_seed": {
+                    t: success_rate(
+                        [r for (u, _), rows in runs.items() if u == t for r in rows],
+                        metric,
+                        tasks,
+                    )
+                    for t in train_seeds[name]
+                },
+                "test_seed": {
+                    s: success_rate(
+                        [r for (_, v), rows in runs.items() if v == s for r in rows],
+                        metric,
+                        tasks,
+                    )
+                    for s in seeds
+                },
+            }
+            for name, runs in by_seed.items()
+        }
         report[metric] = {
             "all": overall,
+            "per_seed": per_seed,
             "per_task": task_sr,
             "minus_reference": deltas,
         }
@@ -128,6 +220,16 @@ def main() -> None:
             [title, *arms],
             [["**All 10**", *(f"**{overall[n]:.1f}%**" for n in arms)]],
         )
+        lines.append("")
+        for name in arms:
+            parts = []
+            for kind, label in (("sft_seed", "SFT seed"), ("test_seed", "test seed")):
+                values = per_seed[name][kind]
+                if values:
+                    keys = " / ".join(str(k) for k in values)
+                    sr = " / ".join(f"{v:.1f}" for v in values.values())
+                    parts.append(f"{label} {keys}: {sr}")
+            lines.append(f"- {name}, " + "; ".join(parts))
         lines.append("")
         for name, d in deltas.items():
             low, high = d["ci95"]
