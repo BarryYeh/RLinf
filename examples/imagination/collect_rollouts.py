@@ -41,7 +41,9 @@ in ``<real run>``) up to ``anchor_step``, then its own. LIBERO places the fixtur
 an env's seed, which the vector env derives from the batch slot, so each episode
 runs in its source's batch slot, with the real run's ``num_envs`` and seed: the
 replayed frames up to ``anchor_step`` then equal the source's, and
-``prefix_max_diff`` records their largest pixel difference. ``--replay-kept`` replays
+``prefix_max_diff`` records their largest pixel difference. At seed 0 a smaller
+``--num-envs`` replays only the episodes whose source slot is below it, since slot
+``i`` is then seeded ``i`` at any batch size. ``--replay-kept`` replays
 only the episodes that ``export_imagined.py`` datasets kept, each up to its exported
 length. ``success`` is the goal check at any replayed step, the source's steps
 included. With ``--prefix-real``, ``--part`` takes every n-th batch instead of job.
@@ -318,14 +320,18 @@ def main() -> None:
     prefix = args.prefix_real is not None
     if prefix:
         real = Path(args.prefix_real)
-        num_envs, seed = recorded_layout(real)
-        if args.num_envs not in (None, num_envs):
-            raise ValueError(
-                f"Expected --num-envs {num_envs} as in {real}, got {args.num_envs}."
-            )
+        recorded_envs, seed = recorded_layout(real)
         if seed not in (None, args.seed):
             raise ValueError(f"Expected --seed {seed} as in {real}, got {args.seed}.")
-        args.num_envs = num_envs
+        if args.num_envs is None:
+            args.num_envs = recorded_envs
+        elif args.num_envs != recorded_envs and not (
+            args.seed == 0 and args.num_envs < recorded_envs
+        ):
+            raise ValueError(
+                f"Expected --num-envs {recorded_envs} as in {real}, or fewer at seed "
+                f"0, got {args.num_envs} at seed {args.seed}."
+            )
     elif args.num_envs is None:
         args.num_envs = 50
     env = build_env(args)
@@ -338,7 +344,14 @@ def main() -> None:
     if prefix:
         run = Path(args.replay_actions)
         lengths = kept_lengths(args.replay_kept, run) if args.replay_kept else None
-        jobs = prefix_jobs(run, real, lengths, args.num_envs, args.max_episode_steps)
+        jobs = prefix_jobs(run, real, lengths, recorded_envs, args.max_episode_steps)
+        skipped = sum(job[-1] >= args.num_envs for job in jobs)
+        jobs = [job for job in jobs if job[-1] < args.num_envs]
+        if skipped:
+            logger.info(
+                f"Skipping {skipped} episodes whose source slot is {args.num_envs} or "
+                f"above"
+            )
     elif replay:
         jobs = replay_jobs(Path(args.replay_actions), args.max_episode_steps)
     if replay:

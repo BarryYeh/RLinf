@@ -101,6 +101,9 @@ class WorldModelEnv:
             self.num_envs, dtype=torch.float32, device=self.device
         )
         self.enable_kir = cfg.get("enable_kir", True)
+        # Each init trajectory file then holds the frames up to its start frame, the
+        # last, and its last condition_frame_length frames are the condition window.
+        self.condition_on_init_history = cfg.get("condition_on_init_history", False)
         self.dataset = self._build_dataset(cfg)
         if self.record_metrics:
             self._init_metrics()
@@ -216,8 +219,17 @@ class WorldModelEnv:
                     f"{self._backend_cls.__name__} does not support enable_kir"
                 )
             self.enable_kir = False
+        if self.condition_on_init_history and self.enable_kir:
+            raise ValueError(
+                "Expected enable_kir: False with condition_on_init_history, which "
+                "fills the condition window from the init file; got enable_kir: True."
+            )
         return NpyTrajectoryDatasetWrapper(
-            cfg.initial_image_path, enable_kir=self.enable_kir
+            cfg.initial_image_path,
+            start_select_policy=(
+                "all_frames" if self.condition_on_init_history else "first_frame"
+            ),
+            enable_kir=self.enable_kir,
         )
 
     def _record_metrics(self, step_reward, terminations, infos):
@@ -300,23 +312,37 @@ class WorldModelEnv:
         if len(episode_data["start_items"]) == 0:
             raise ValueError(f"Empty start_items for episode {episode_idx}")
 
-        first_frame = episode_data["start_items"][0]
+        start_items = episode_data["start_items"]
+        first_frame = start_items[0]
+        start_frame = start_items[-1] if self.condition_on_init_history else first_frame
         task_desc = str(episode_data.get("task", ""))
 
-        if "image" not in first_frame:
+        if any("image" not in item for item in start_items):
             raise ValueError(f"No 'image' key in frame for episode {episode_idx}")
 
         # Get init_ee_pose if available
-        if "observation.state" in first_frame:
-            init_ee_pose = first_frame["observation.state"].numpy()
+        if "observation.state" in start_frame:
+            init_ee_pose = start_frame["observation.state"].numpy()
         else:
             init_ee_pose = None
 
         action_dim = getattr(self.cfg, "action_dim", DEFAULT_ACTION_DIM)
 
-        # Repeat to fill condition frames: [3, H, W] -> [3, condition_frame_length, H, W]
-        env_img_tensor = self._to_condition_frame(first_frame["image"]).unsqueeze(1)
-        env_img_tensor = env_img_tensor.repeat(1, self.condition_frame_length, 1, 1)
+        if self.condition_on_init_history:
+            # Each frame is converted once: the normalization works in place. A file
+            # shorter than the window repeats its first frame in the leading slots.
+            history = [
+                self._to_condition_frame(item["image"])
+                for item in start_items[-self.condition_frame_length :]
+            ]
+            history = [history[0]] * (
+                self.condition_frame_length - len(history)
+            ) + history
+            env_img_tensor = torch.stack(history, dim=1)
+        else:
+            # Repeat to fill condition frames: [3, H, W] -> [3, condition_frame_length, H, W]
+            env_img_tensor = self._to_condition_frame(first_frame["image"]).unsqueeze(1)
+            env_img_tensor = env_img_tensor.repeat(1, self.condition_frame_length, 1, 1)
 
         env_condition_action = np.zeros(
             (self.condition_frame_length, action_dim), dtype=np.float32
@@ -331,7 +357,11 @@ class WorldModelEnv:
 
         # first condition frame is the reference frame,
         # so the length of target_items should be condition_frame_length - 1
-        if self.supports_kir and len(target_items) == self.condition_frame_length - 1:
+        if (
+            self.supports_kir
+            and not self.condition_on_init_history
+            and len(target_items) == self.condition_frame_length - 1
+        ):
             for target_idx, target_frame in enumerate(target_items):
                 if "image" not in target_frame or "action" not in target_frame:
                     raise ValueError(

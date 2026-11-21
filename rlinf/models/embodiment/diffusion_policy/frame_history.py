@@ -24,7 +24,7 @@ class FrameHistory:
     that conditions on several frames keeps them itself, keyed by batch slot. A
     slot must map to the same env across calls, and a new episode must start every
     ``reset_interval`` calls (``None`` never resets): a fresh history repeats the
-    current frame.
+    current frame, unless ``reset`` was given the frames before it.
     """
 
     def __init__(self, n_obs_steps: int, reset_interval: Optional[int] = None):
@@ -32,14 +32,34 @@ class FrameHistory:
         self.reset_interval = reset_interval
         self.reset()
 
-    def reset(self) -> None:
-        """Forget the frames of every slot."""
+    def reset(self, past: Optional[torch.Tensor] = None) -> None:
+        """Forget the frames of every slot.
+
+        Args:
+            past: ``[B, n_obs_steps - 1, H, W, 3]`` frames, oldest first, that the
+                next update's frames follow, for an episode that starts mid-way.
+        """
+        if past is not None and past.shape[1] != self.n_obs_steps - 1:
+            raise ValueError(
+                f"Expected {self.n_obs_steps - 1} past frames per slot, got "
+                f"{past.shape[1]}."
+            )
         self._frames: Optional[torch.Tensor] = None
+        self._past = past
         self._num_calls = 0
 
     def update(self, frames: torch.Tensor) -> torch.Tensor:
         """Append ``[B, H, W, 3]`` frames and return the ``[B, S, H, W, 3]`` history."""
-        if (
+        if self._past is not None:
+            if self._past.shape[0] != frames.shape[0]:
+                raise ValueError(
+                    f"Expected frames for the {self._past.shape[0]} slots given to "
+                    f"reset, got {frames.shape[0]}."
+                )
+            past = self._past.to(device=frames.device, dtype=frames.dtype)
+            self._frames = torch.cat([past, frames.unsqueeze(1)], dim=1)
+            self._past = None
+        elif (
             self._frames is None
             or self._frames.shape[0] != frames.shape[0]
             or (

@@ -54,8 +54,7 @@ VAL_REAL=${VAL_REAL:-$DS/runs/imagination/real_val_dit_ep10_30k_k4}
 K=${K:-4}
 N=${N:-8}
 KEEP=${KEEP:-4}
-ANCHOR_STEP=${ANCHOR_STEP:-0}
-ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = ANCHOR_STEP
+ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = start every imagined episode from its reset frame
 ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-samples 32"
 # A reward/train.py dino run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
 # = Robometer, as in run dirs from before the head.
@@ -78,7 +77,7 @@ export HF_HOME=${HF_HOME:-$DS/cache/huggingface}
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$REPO
 CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
 SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL K N KEEP
-  ANCHOR_STEP SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
+  SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
 [ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_ARGS)
 [ -z "$JUDGE_HEAD" ] || SETTINGS+=(JUDGE_HEAD)
@@ -100,6 +99,9 @@ path = Path(sys.argv[1])
 settings = dict(line.split("\t", 1) for line in os.environ["SETTINGS_TSV"].splitlines())
 if path.exists():
     recorded = json.loads(path.read_text())["settings"]
+    # Retired: start points come only from anchors.json; 0 was the reset frame.
+    if recorded.pop("ANCHOR_STEP", "0") != "0":
+        sys.exit(f"Expected ANCHOR_STEP 0 in {path}; a fixed start step is no longer supported.")
     if recorded != settings:
         diff = {k: (recorded.get(k), v) for k, v in settings.items() if recorded.get(k) != v}
         sys.exit(f"Expected the settings recorded in {path}, found changes {diff}; use a new run dir.")
@@ -162,7 +164,7 @@ anchor_report() {
 }
 
 imagine() {
-  local trials p pids=() start=(--anchor-step "$ANCHOR_STEP")
+  local trials p pids=() start=()
   [ -n "$ANCHOR_METHOD" ] && start=(--anchors "$RUN/anchors.json")
   # The real run's trial ids, split into PARTS contiguous ranges of near-equal size.
   read -ra trials <<< "$($PY -c "
@@ -293,7 +295,7 @@ monitor() {
   "$OPENSORA_VENV/bin/python" "$IMAGINATION/imagine_rollouts.py" --mode replay \
     --real "$m/real" --wm-ckpt "$WM_CKPT" --out "$m/replay" \
     --reruns "$($PY -c "import json; print(json.load(open('$m/real/summary.json'))['reruns'])")" \
-    --anchor-step "$ANCHOR_STEP" --num-envs 10 --seed "$SEED" --no-fused-kernels \
+    --num-envs 10 --seed "$SEED" --no-fused-kernels \
     > "$m/replay.log" 2>&1 || return 1
   judge "$m/real" && judge "$m/replay" || return 1
   $PY "$IMAGINATION/wm_fidelity.py" --real "$m/real" --replay "$m/replay" \

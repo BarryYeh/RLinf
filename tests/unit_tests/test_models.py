@@ -2022,3 +2022,22 @@ def test_multitask_dit_draws_several_samples_per_observation_like_repeated_input
 def test_multitask_dit_rejects_a_crop_the_vision_encoder_cannot_take(monkeypatch):
     with pytest.raises(ValueError, match="input size"):
         _tiny_multitask_dit(monkeypatch, crop_shape=[24, 24])
+
+
+def test_frame_history_starts_from_the_past_frames_given_to_reset():
+    from rlinf.models.embodiment.diffusion_policy.frame_history import FrameHistory
+
+    history = FrameHistory(n_obs_steps=2, reset_interval=4)
+    frame = lambda v: torch.full((3, 2, 2, 3), v, dtype=torch.uint8)  # noqa: E731
+    history.reset(past=frame(1).unsqueeze(1))
+    assert history.update(frame(2))[:, :, 0, 0, 0].tolist() == [[1, 2]] * 3
+    assert history.update(frame(3))[:, :, 0, 0, 0].tolist() == [[2, 3]] * 3
+    history.reset()
+    assert history.update(frame(4))[:, :, 0, 0, 0].tolist() == [[4, 4]] * 3
+
+
+def test_frame_history_rejects_past_frames_that_do_not_fill_the_history():
+    from rlinf.models.embodiment.diffusion_policy.frame_history import FrameHistory
+
+    with pytest.raises(ValueError, match="Expected 2 past frames"):
+        FrameHistory(n_obs_steps=3).reset(past=torch.zeros(1, 1, 2, 2, 3))
