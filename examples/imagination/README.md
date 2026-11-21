@@ -104,7 +104,7 @@ The stock WM's bundled init frames are not keyed to these states; `imagine_rollo
 
 `run_protocol.sh` runs one experiment end to end with fixed settings, so two runs differ only in the settings recorded in their `protocol.json`.
 It starts from the base policy (ep1 @ 30k) and the stock WM, and compares three arms on the test states: **Base**, **Demos only**, and **Demos + imagined**.
-The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1_seeds` as the validation run (`VAL_REAL`).
+The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1_seeds0-1-2-42` as the validation run (`VAL_REAL`).
 Demos + imagined applies the ranking of targeted imagination (8 rollouts per state, top 4) to every task, as broad imagination does, so it changes only task coverage against targeted imagination.
 The chunk-level arm, the oracle arm, and WM fine-tuning are not part of it.
 
@@ -127,7 +127,7 @@ flowchart TD
   BA[("base policy<br/>ep1 @30k")] --> EB["eval_base<br/>one pass per test seed"]
   SD --> ED["eval_demos<br/>every SFT run x every test seed"]
   SI --> EI["eval_imagined<br/>every SFT run x every test seed"]
-  VA[("real_val_ep1_seeds")] --> MO["monitor: WM replay<br/>of the validation run"]
+  VA[("real_val_ep1_seeds0-1-2-42")] --> MO["monitor: WM replay<br/>of the validation run"]
   EB --> RP["report: SR at any step, per SFT and test seed,<br/>paired bootstrap over states"]
   ED --> RP
   EI --> RP
