@@ -44,13 +44,13 @@ RUN=$(realpath -m "${1:?usage: run_protocol.sh <run_dir>}")
 REPO=$(realpath "$(dirname "$0")/../..")
 DS=$HOME/datastorage
 
-BASE_CKPT=${BASE_CKPT:-$DS/runs/rlinf/20261102-multitask_dit_sweep/ep10/libero_spatial_sft_multitask_dit_ep10/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt}
+BASE_CKPT=${BASE_CKPT:-$DS/runs/rlinf/20261102-multitask_dit_sweep/ep1/libero_spatial_sft_multitask_dit_ep1/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt}
 MODEL_CFG=${MODEL_CFG:-$REPO/examples/embodiment/config/model/multitask_dit.yaml}
 WM_CKPT=${WM_CKPT:-$DS/models/RLinf-OpenSora-LIBERO-Spatial}
 STATES=${STATES:-$DS/datasets/libero_spatial_states}
 DEMOS=${DEMOS:-$DS/datasets/libero}
-DEMOS_PER_TASK=${DEMOS_PER_TASK:-10}
-VAL_REAL=${VAL_REAL:-$DS/runs/imagination/real_val_dit_ep10_30k_k4}
+DEMOS_PER_TASK=${DEMOS_PER_TASK:-1}
+VAL_REAL=${VAL_REAL:-$DS/datasets/dream/real/real_val_ep1}
 K=${K:-4}
 N=${N:-8}
 KEEP=${KEEP:-4}
