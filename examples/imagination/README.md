@@ -103,7 +103,8 @@ The stock WM's bundled init frames are not keyed to these states; `imagine_rollo
 ### Protocol
 
 `run_protocol.sh` runs one experiment end to end with fixed settings, so two runs differ only in the settings recorded in their `protocol.json`.
-It starts from the base policy (ep10 @ 30k) and the stock WM, and compares three arms on the test states: **Base**, **Demos only**, and **Demos + imagined**.
+It starts from the base policy (ep1 @ 30k) and the stock WM, and compares three arms on the test states: **Base**, **Demos only**, and **Demos + imagined**.
+The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1` as the validation run (`VAL_REAL`).
 Demos + imagined applies the ranking of targeted imagination (8 rollouts per state, top 4) to every task, as broad imagination does, so it changes only task coverage against targeted imagination.
 The chunk-level arm, the oracle arm, and WM fine-tuning are not part of it.
 
@@ -111,16 +112,40 @@ The chunk-level arm, the oracle arm, and WM fine-tuning are not part of it.
 bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protocol_v1
 ```
 
+```mermaid
+flowchart TD
+  RE["real: base policy in LIBERO<br/>300 imagination states x K=4"] --> AN["anchors: failure start points<br/>(ANCHOR_METHOD, e.g. rnd_oe)"]
+  AN --> AR["anchor_report"]
+  RE --> IM["imagine: N=8 WM rollouts per state<br/>from anchors or the reset frame"]
+  AN --> IM
+  IM --> JU["judge: DINO head<br/>(Robometer alongside)"]
+  JU --> EX["export: top KEEP=4 judged<br/>successes per state"]
+  EX --> RK["replay_kept: kept actions<br/>replayed in LIBERO (measured only)"]
+  DE[("LIBERO demos<br/>DEMOS_PER_TASK=1")] --> SD["sft_demos<br/>one run per SFT seed"]
+  DE --> SI["sft_imagined: demos + imagined 50/50<br/>one run per SFT seed"]
+  EX --> SI
+  BA[("base policy<br/>ep1 @30k")] --> EB["eval_base<br/>one pass per test seed"]
+  SD --> ED["eval_demos<br/>every SFT run x every test seed"]
+  SI --> EI["eval_imagined<br/>every SFT run x every test seed"]
+  VA[("real_val_ep1")] --> MO["monitor: WM replay<br/>of the validation run"]
+  EB --> RP["report: SR at any step, per SFT and test seed,<br/>paired bootstrap over states"]
+  ED --> RP
+  EI --> RP
+  AR --> RP
+  RK --> RP
+  MO --> RP
+```
+
 | Stage | Does | Settings | Time |
 |---|---|---|---|
 | `real` | Base policy in LIBERO on the imagination states | 4 reruns per state (1,200 episodes) | ~2 h |
 | `anchors` | Only with `ANCHOR_METHOD` set: [failure anchors](#failure-anchors) from the real run | `rnd_oe` recommended; 6-chunk sums, per-step threshold at the 90th percentile, first crossing, 16-step lead | — |
 | `anchor_report` | Only with `ANCHOR_METHOD` set: `anchor_report.md`, the anchors' alarm rates (TPR, TNR, FPR, FNR), median anchor, and states from anchor / reset, all tasks and per task (`anchor/compare_anchors.py --report`) | — | seconds |
-| `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts, part p on GPU p % `NGPU` | ~18 h |
+| `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts, part p on GPU p % `NGPU` | ~8.5 h on 2 GPUs |
 | `judge` | Robometer and DINO-head success calls on the imagined rollouts; the head's decide the export (Robometer's with `JUDGE_HEAD=`) | threshold 0.5, 3 scores in a row; Robometer every 8 steps, head clips ending every 8 steps | ~1 h |
 | `export` | One dataset per task: per state, the top 4 judged successes, cut at `success_step` | — | minutes |
 | `replay_kept` | Each kept episode replayed open loop in LIBERO: its real source episode's actions up to the anchor, in the source's batch slot (pixel-exact), then the kept actions; `replay_kept/report.json` has sim success and failure per task. Measured only, the export does not depend on it | at most `ENV_BUDGET` (60) envs at once | ~40 min |
-| `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the 10 demos per task, or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half; one run per SFT seed into `sft/<arm>/seed_<t>/` | `SFT_SEEDS` 1000,42,1001 (`actor.seed`) | ~1.7 h per run |
+| `sft_demos`, `sft_imagined` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the demos (1 per task), or on the demos and imagined data at 50/50 per batch, with equal weight per task in the imagined half; one run per SFT seed into `sft/<arm>/seed_<t>/` | `SFT_SEEDS` 1000,42,1001 (`actor.seed`) | ~1.7 h per run |
 | `eval_*` | Base and every SFT run on the 500 test states, one pass per test seed into `eval/base/seed_<s>/` and `eval/<arm>/train_<t>/seed_<s>/` | `TEST_SEEDS` 0,1,42 | ~40 min per pass |
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
 | `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data, anchor detection, the kept data's replay, and disagreement per task | — | minutes |
