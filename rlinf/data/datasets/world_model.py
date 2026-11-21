@@ -72,6 +72,12 @@ def closest_timestamp(**kwargs: Any) -> list[int]:
     return [closest_idx.item()]
 
 
+@FUNC_MAPPING.register("all_frames")
+def all_frames(**kwargs: Any) -> list[int]:
+    """Return the indices of every frame."""
+    return list(range(len(kwargs["episode_frame_idxs"])))
+
+
 @FUNC_MAPPING.register("first_n_frames")
 def first_n_frames(**kwargs: Any) -> list[int]:
     """Return the indices of the first n frames."""

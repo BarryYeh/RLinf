@@ -125,7 +125,7 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
 | `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data, anchor detection, the kept data's replay, and disagreement per task | — | minutes |
 
-Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_STEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
+Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
 A rerun with the same run directory skips finished stages (`<stage>.done`) and refuses changed settings.
 `BASE_EVAL` reuses a finished test evaluation of the base policy instead of rerunning it.
 
@@ -225,7 +225,7 @@ Ask the project owner before changing any of these.
 - **Filtering.** An absolute success floor, then within-group top-k: 8 imagined rollouts per state, keeping the 4 judged successes with the highest mean score.
   Never rank alone, because the best of an all-failure group is still a failure.
   The floor is Robometer alone, with the judge settings of [targeted imagination](experiments/targeted.md), not recalibrated.
-- **Start step.** Imagination starts from the real reset frame (`--anchor-step 0`) by default; [failure anchors](#failure-anchors) (`ANCHOR_METHOD=ace`) are an opt-in arm.
+- **Start step.** Imagination starts from the real reset frame by default; [failure anchors](#failure-anchors) (`ANCHOR_METHOD=ace`) are an opt-in arm.
 - **Training frames.** The policy trains on imagined frames and has no real-frame replay arm.
 - **Fine-tuning.** Only the WM is fine-tuned, on real rollouts. Robometer is used off the shelf.
 

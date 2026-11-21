@@ -227,9 +227,15 @@ class DiffusionPolicy(nn.Module, BasePolicy):
             sample = self.noise_scheduler.step(eps, t, sample, num_steps, generator)
         return self.unnormalize_actions(sample)
 
-    def reset(self) -> None:
-        """Forget the frame history of every batch slot."""
-        self._history.reset()
+    def reset(self, past_frames: Optional[torch.Tensor] = None) -> None:
+        """Forget the frame history of every batch slot.
+
+        Args:
+            past_frames: uint8 ``[B, n_obs_steps - 1, H, W, 3]`` frames observed
+                before the next call, oldest first, spaced ``num_action_chunks``
+                env steps apart; the next call's history then starts from them.
+        """
+        self._history.reset(past_frames)
 
     def predict_action_batch(
         self, env_obs: dict[str, Any], mode: str = "eval", **kwargs

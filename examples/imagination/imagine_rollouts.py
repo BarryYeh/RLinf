@@ -14,20 +14,25 @@
 
 """Roll out episodes in the OpenSora world model from frames of real LIBERO rollouts.
 
-``--real`` is a finished ``collect_rollouts.py`` run. An episode starts from a real
-episode's frame at ``--anchor-step`` (0 is the reset frame) and runs to
-``--max-episode-steps`` of the real episode. That frame is the world model's initial
-frame, written to ``<out>/init_frames/`` in its trajectory format; the condition
-window repeats it with the env's reset condition actions, at any anchor.
+``--real`` is a finished ``collect_rollouts.py`` run. Without ``--anchors`` every
+episode starts from its real episode's reset frame; with an ``anchor/select.py``
+output it starts from that file's start points, mid-way at a failure anchor or, for a
+state without one, at the reset frame. An episode runs in whole chunks to
+``--max-episode-steps`` of the real episode, or for at most ``--max-chunks`` chunks.
+Its start frame is the world model's initial frame, written to ``<out>/init_frames/``
+in its trajectory format after the real frames before it: those fill the world
+model's condition window and the policy's frame history as they were when the real
+episode reached that step. A start fewer frames after the reset than a window holds
+repeats the reset frame for the missing ones.
 
 ``--mode policy`` runs the policy closed loop in the world model, ``--reruns`` times
-per state, from the state's rerun 0. With ``--anchors`` (an ``anchor/select.py``
-output) each state instead has a list of start points, each a real rerun and its own
-anchor step, and imagined rerun ``k`` starts from point ``k`` modulo their number.
-``--mode replay`` feeds each real episode's actions from the anchor on to the world
-model open loop, starting from that episode's own frame; it measures the dynamics
-without the policy reacting to generated frames. With ``--anchors`` it replays each
-failed episode from its own anchor, and ``--reruns`` is unused.
+per state, from the state's rerun 0. With ``--anchors`` each state instead has a list
+of start points, each a real rerun and its own anchor step, and imagined rerun ``k``
+starts from point ``k`` modulo their number. ``--mode replay`` feeds each real
+episode's actions to the world model open loop, starting from that episode's own
+frame; it measures the dynamics without the policy reacting to generated frames.
+Without ``--anchors`` it replays reruns ``0`` to ``--reruns - 1`` from the reset
+frame; with them it replays each failed episode from its own anchor.
 
 Each episode is written to ``<out>/episodes/state_<id>_rerun_<k>.npz`` with the
 generated frames (the initial frame plus one per step), the actions, the world
@@ -97,22 +102,30 @@ def parse_args() -> argparse.Namespace:
         help="Task ids, as 'a-b' (inclusive) or a comma list; default: every task.",
     )
     parser.add_argument(
+        "--states",
+        default=None,
+        help="Init-state ids, as 'a-b' (inclusive) or a comma list; default: every "
+        "state the trial and task filters keep.",
+    )
+    parser.add_argument(
         "--reruns",
         type=int,
         default=1,
         help="Rollouts per state in policy mode; real reruns replayed in replay mode.",
     )
     parser.add_argument(
-        "--anchor-step",
-        type=int,
-        default=0,
-        help=f"Real step the episode starts from; a multiple of {CHUNK}.",
-    )
-    parser.add_argument(
         "--anchors",
         default=None,
-        help="anchor/select.py output: per-state start points (policy mode), or "
-        "the failed episodes' anchors (replay mode); replaces --anchor-step.",
+        help="anchor/select.py output: per-state start points (policy mode) or the "
+        "failed episodes' anchors (replay mode); default: every episode starts from "
+        "its reset frame.",
+    )
+    parser.add_argument(
+        "--max-chunks",
+        type=int,
+        default=None,
+        help=f"Most {CHUNK}-step chunks imagined per episode; default: up to "
+        "--max-episode-steps.",
     )
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--max-episode-steps", type=int, default=240)
@@ -153,10 +166,10 @@ def load_episode_anchors(path: str, states: set[int]) -> dict[tuple[int, int], i
 
 
 def write_init_frames(
-    real: Path, anchors: dict[tuple[int, int], int], out: Path
+    real: Path, anchors: dict[tuple[int, int], int], out: Path, num_frames: int
 ) -> dict[tuple[int, int], int]:
-    """Write one single-frame trajectory per ``(state_id, rerun)`` source episode,
-    from its frame at its anchor step.
+    """Write one trajectory per ``(state_id, rerun)`` source episode: its last
+    ``num_frames`` frames up to and including the one at its anchor step.
 
     Returns each source's index in the world model's dataset, which lists the
     trajectory files in sorted order.
@@ -168,14 +181,22 @@ def write_init_frames(
     for (state_id, rerun), anchor in anchors.items():
         name = episode_name(state_id, rerun)
         with np.load(real / "episodes" / f"{name}.npz") as episode:
-            frame = {
-                "image": episode["frames"][anchor],
-                "reward": 0.0,
-                "instruction": str(episode["task"]),
-                "delta_action": np.zeros(7, dtype=np.float64),
-            }
+            task = str(episode["task"])
+            trajectory = [
+                {
+                    "image": image,
+                    "reward": 0.0,
+                    "instruction": task,
+                    "delta_action": np.zeros(7, dtype=np.float64),
+                }
+                for image in episode["frames"][
+                    max(anchor - num_frames + 1, 0) : anchor + 1
+                ]
+            ]
         np.save(
-            init_dir / f"{name}.npy", np.array([frame], dtype=object), allow_pickle=True
+            init_dir / f"{name}.npy",
+            np.array(trajectory, dtype=object),
+            allow_pickle=True,
         )
     names = sorted(str(p) for p in init_dir.glob("*.npy"))
     return {
@@ -183,9 +204,21 @@ def write_init_frames(
     }
 
 
-def build_env(args: argparse.Namespace, init_dir: Path, num_steps: int):
-    from rlinf.envs.sim.world_model import WorldModelEnv
+def past_frames(
+    real: Path, sources: list[tuple[tuple[int, int], int]], num_past: int
+) -> torch.Tensor:
+    """``[B, num_past, H, W, 3]`` frames the policy saw before each source episode's
+    anchor, oldest first, one chunk apart; before the reset frame it saw the reset
+    frame."""
+    rows = []
+    for (state_id, rerun), anchor in sources:
+        steps = [max(anchor - CHUNK * k, 0) for k in range(num_past, 0, -1)]
+        with np.load(real / "episodes" / f"{episode_name(state_id, rerun)}.npz") as ep:
+            rows.append(ep["frames"][steps])
+    return torch.from_numpy(np.stack(rows))
 
+
+def env_config(args: argparse.Namespace, init_dir: Path, num_steps: int):
     cfg = OmegaConf.load(ENV_CFG)
     cfg.opensora_wm_hf_ckpt_path = str(Path(args.wm_ckpt).resolve())
     cfg.initial_image_path = str(init_dir)
@@ -198,12 +231,11 @@ def build_env(args: argparse.Namespace, init_dir: Path, num_steps: int):
     cfg.success_reward_threshold = args.success_threshold
     cfg.seed = args.seed
     cfg.video_cfg.save_video = False
+    cfg.condition_on_init_history = True
     if args.no_fused_kernels:
         cfg.world_model_cfg.model.enable_flash_attn = False
         cfg.world_model_cfg.model.enable_layernorm_kernel = False
-    return WorldModelEnv(
-        cfg, num_envs=args.num_envs, seed_offset=0, total_num_processes=1
-    )
+    return cfg
 
 
 def to_uint8(frames: torch.Tensor) -> np.ndarray:
@@ -216,11 +248,6 @@ def main() -> None:
     args = parse_args()
     if args.mode == "policy" and args.ckpt is None:
         raise ValueError("Expected --ckpt in policy mode, got none.")
-    if args.anchors and args.anchor_step:
-        raise ValueError(
-            f"Expected --anchors with --anchor-step 0, got --anchor-step "
-            f"{args.anchor_step}."
-        )
     if args.max_episode_steps % CHUNK != 0:
         raise ValueError(
             f"Expected --max-episode-steps divisible by the world-model chunk {CHUNK}, "
@@ -231,19 +258,31 @@ def main() -> None:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
+    if args.max_chunks is not None and args.max_chunks < 1:
+        raise ValueError(f"Expected --max-chunks >= 1, got {args.max_chunks}.")
     trials = parse_ids(args.trials) if args.trials else None
     tasks = parse_ids(args.tasks) if args.tasks else None
+    state_ids = parse_ids(args.states) if args.states else None
     meta = {
         r["state_id"]: (r["task_id"], r["trial_id"], r["task"])
         for r in load_records(real)
         if (trials is None or r["trial_id"] in trials)
         and (tasks is None or r["task_id"] in tasks)
+        and (state_ids is None or r["state_id"] in state_ids)
     }
+
+    def horizon(anchor: int) -> int:
+        """Steps imagined from a start at real step ``anchor``: whole chunks."""
+        chunks = (args.max_episode_steps - anchor) // CHUNK
+        if args.max_chunks is not None:
+            chunks = min(chunks, args.max_chunks)
+        return chunks * CHUNK
+
     states = sorted(meta)
     jobs = [(s, k) for k in range(args.reruns) for s in states]
     # Each job's (real rerun, anchor step): with --anchors the state's start points
-    # in turn, or in replay mode each failed episode at its anchor; else policy
-    # episodes start from rerun 0 and replays from their own episode.
+    # in turn, or in replay mode each failed episode at its anchor; else the reset
+    # frame of rerun 0 (policy) or of the replayed episode itself.
     if args.anchors and args.mode == "replay":
         anchored = load_episode_anchors(args.anchors, set(states))
         jobs = sorted(anchored)
@@ -252,18 +291,18 @@ def main() -> None:
         points = load_anchors(args.anchors, states)
         start = {(s, k): points[s][k % len(points[s])] for s, k in jobs}
     else:
-        start = {
-            (s, k): (0 if args.mode == "policy" else k, args.anchor_step)
-            for s, k in jobs
-        }
+        start = {(s, k): (0 if args.mode == "policy" else k, 0) for s, k in jobs}
     for job, (_, anchor) in start.items():
-        if anchor % CHUNK or not 0 <= anchor < args.max_episode_steps:
+        if not 0 <= anchor <= args.max_episode_steps - CHUNK:
             raise ValueError(
-                f"Expected anchor steps that are multiples of {CHUNK} in [0, "
-                f"{args.max_episode_steps}), got {anchor} for {episode_name(*job)}."
+                f"Expected anchor steps in [0, {args.max_episode_steps - CHUNK}], so "
+                f"that a {CHUNK}-step chunk fits, got {anchor} for {episode_name(*job)}."
             )
     anchors = {(s, r): a for (s, _), (r, a) in start.items()}
-    dataset_index = write_init_frames(real, anchors, out)
+    cfg = env_config(args, out / "init_frames", args.max_episode_steps)
+    dataset_index = write_init_frames(
+        real, anchors, out, cfg.world_model_cfg.condition_frame_length
+    )
     num_episodes = len(jobs)
     steps = sorted({a for _, a in start.values()})
     logger.info(
@@ -292,7 +331,11 @@ def main() -> None:
     # Sorted by anchor step, a batch's episodes have about the same length.
     jobs.sort(key=lambda job: start[job][1])
 
-    env = build_env(args, out / "init_frames", args.max_episode_steps)
+    from rlinf.envs.sim.world_model import WorldModelEnv
+
+    env = WorldModelEnv(
+        cfg, num_envs=args.num_envs, seed_offset=0, total_num_processes=1
+    )
     if env.chunk != CHUNK:
         raise ValueError(f"Expected a world-model chunk of {CHUNK}, got {env.chunk}.")
     policy = (
@@ -305,9 +348,9 @@ def main() -> None:
         batch = jobs[batch_start : batch_start + args.num_envs]
         # The env needs a full batch; padding slots repeat the first job and are dropped.
         padded = batch + [batch[0]] * (args.num_envs - len(batch))
-        # Each episode ends at the real episode's last step; the batch runs until
-        # its earliest-anchored episode does.
-        num_chunks = (args.max_episode_steps - start[batch[0]][1]) // CHUNK
+        # Each episode ends at the real episode's last step or its chunk limit; the
+        # batch runs until its earliest-anchored episode does.
+        num_chunks = horizon(start[batch[0]][1]) // CHUNK
         if policy is None:
             # A later-anchored episode runs out of real actions before the batch
             # ends; zeros fill the rest, and those steps are cut when it is saved.
@@ -316,7 +359,7 @@ def main() -> None:
                 rerun, anchor = start[job]
                 name = episode_name(job[0], rerun)
                 with np.load(real / "episodes" / f"{name}.npz") as ep:
-                    taken = ep["actions"][anchor:]
+                    taken = ep["actions"][anchor : anchor + num_chunks * CHUNK]
                 if real_actions is None:
                     real_actions = np.zeros(
                         (len(padded), num_chunks * CHUNK, taken.shape[1]), np.float32
@@ -328,7 +371,9 @@ def main() -> None:
             )
         )
         if policy is not None:
-            policy.reset()
+            sources = [((job[0], start[job][0]), start[job][1]) for job in padded]
+            num_past = policy.cfg.n_obs_steps - 1
+            policy.reset(past_frames(real, sources, num_past) if num_past else None)
 
         frames = [obs["main_images"].cpu().numpy()[:, None]]
         actions, rm_reward = [], []
@@ -350,7 +395,7 @@ def main() -> None:
         for slot, (state_id, rerun) in enumerate(batch):
             task_id, trial_id, task = meta[state_id]
             source_rerun, anchor = start[(state_id, rerun)]
-            length = args.max_episode_steps - anchor
+            length = horizon(anchor)
             step_success = rm_reward[slot, :length] >= args.success_threshold
             hits = np.flatnonzero(step_success)
             record = {
@@ -389,14 +434,13 @@ def main() -> None:
         ckpt=os.path.abspath(args.ckpt) if args.ckpt else None,
         model_cfg=os.path.abspath(args.model_cfg),
         reruns=args.reruns,
-        anchor_step=args.anchor_step,
         anchors=os.path.abspath(args.anchors) if args.anchors else None,
+        max_chunks=args.max_chunks,
         success_threshold=args.success_threshold,
     )
     logger.info(
         f"Imagined success rate {summary['success_rate']:.3f} over {len(results)} "
-        f"episodes (at step {args.max_episode_steps}: "
-        f"{summary['success_at_end_rate']:.3f})"
+        f"episodes (at their last step: {summary['success_at_end_rate']:.3f})"
     )
 
 
