@@ -148,7 +148,7 @@ def _read_episode(path: Path) -> dict:
     with np.load(path) as episode:
         info = {
             k: episode[k].item()
-            for k in ("state_id", "task_id", "trial_id", "rerun", "task", "success")
+            for k in ("state_id", "task_id", "trial_id", "task", "success")
         }
         info["first_success_step"] = int(episode["first_success_step"])
         info["num_actions"] = len(episode["actions"])

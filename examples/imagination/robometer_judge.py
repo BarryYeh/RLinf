@@ -40,7 +40,10 @@ import torch
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger(__name__)
 
-RECORD_KEYS = ("state_id", "task_id", "trial_id", "rerun", "task")
+RECORD_KEYS = ("state_id", "task_id", "trial_id", "task")
+# What identifies an episode within its state: rerun in older runs, seed for a policy
+# rollout, sample for an imagined one.
+EPISODE_KEYS = ("rerun", "seed", "sample")
 
 
 def parse_args() -> argparse.Namespace:
@@ -113,7 +116,8 @@ def main() -> None:
                         f"steps, got {num_frames - 1}."
                     )
                 steps = list(range(0, num_frames, args.stride))
-                record = {k: episode[k].item() for k in RECORD_KEYS}
+                keys = [*RECORD_KEYS, *(k for k in EPISODE_KEYS if k in episode)]
+                record = {k: episode[k].item() for k in keys}
                 samples.append((episode["frames"][steps], str(record["task"])))
             batch.append({"episode": path.stem, **record, "steps": steps})
         inputs = encoder.encode_samples(samples)
