@@ -61,11 +61,10 @@ class RealRun:
 
     @property
     def names(self) -> list[str]:
-        return [episode_name(r["state_id"], r["rerun"]) for r in self.records]
+        return [episode_name(r) for r in self.records]
 
     def episode_path(self, record: dict) -> Path:
-        name = episode_name(record["state_id"], record["rerun"])
-        return self.path / "episodes" / f"{name}.npz"
+        return self.path / "episodes" / f"{episode_name(record)}.npz"
 
     def pre_success_chunks(self, record: dict) -> int:
         """How many leading chunks a successful episode acts before its first success."""

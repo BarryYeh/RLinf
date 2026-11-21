@@ -29,7 +29,7 @@ one row per task. An alarm is a predicted failure: TPR is the share of failures
 alarmed (FNR = 1 - TPR), FPR the share of successes alarmed before their first
 success (TNR = 1 - FPR). The median anchor is over the failures' anchor steps, and
 states from anchor / reset counts the states whose ``sources`` are failure anchors
-or, with no failed rerun, the reset frame.
+or, with no failed episode, the reset frame.
 """
 
 import argparse
@@ -187,7 +187,7 @@ def main() -> None:
             "TNR = 1 - FPR.",
             "- Median anchor: over the failures' anchor steps.",
             "- States from anchor / reset: states whose imagination starts from "
-            "failure anchors / from the reset frame (no failed rerun), from `sources`.",
+            "failure anchors / from the reset frame (no failed episode), from `sources`.",
             "",
         ]
         args.report.write_text("\n".join(lines))

@@ -47,20 +47,20 @@ METRICS = {"success": "Success at any step"}
 
 def load_seeds(run: Path) -> dict[int, list[dict]]:
     """Records per test seed of one model's test eval ``run``."""
-    seeds = {}
+    seeds = defaultdict(list)
     for path in sorted(p for p in run.glob("seed_*") if p.is_dir()):
-        seed = json.loads((path / "summary.json").read_text())["seed"]
-        rows = load_records(path)
+        for r in load_records(path):
+            seeds[r["seed"]].append(r)
+    for seed, rows in seeds.items():
         ids = [r["state_id"] for r in rows]
         if len(ids) != len(set(ids)):
             raise ValueError(
-                f"Expected one episode per state in {path}, found {len(ids)} episodes "
-                f"on {len(set(ids))} states."
+                f"Expected one episode per state for seed {seed} in {run}, found "
+                f"{len(ids)} episodes on {len(set(ids))} states."
             )
-        seeds[seed] = rows
     if not seeds:
         raise FileNotFoundError(f"Expected seed_<s> evaluations in {run}, found none.")
-    return seeds
+    return dict(seeds)
 
 
 def load_arm(run: Path) -> dict[tuple[int | None, int], list[dict]]:

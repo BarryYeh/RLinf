@@ -78,7 +78,7 @@ def main() -> None:
     replayed = defaultdict(list)
     for run in args.replays:
         for record in load_records(Path(run)):
-            replayed[episode_name(record["state_id"], record["rerun"])].append(record)
+            replayed[episode_name(record)].append(record)
     twice = sorted(name for name, rows in replayed.items() if len(rows) > 1)
     missing = sorted(set(kept) - set(replayed))
     extra = sorted(set(replayed) - set(kept))

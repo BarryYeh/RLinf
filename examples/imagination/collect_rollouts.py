@@ -17,10 +17,13 @@
 ``--model-cfg`` selects the Multitask DiT policy config; ``--ckpt`` is its
 SFT ``full_weights.pt``.
 
-Each episode is written to ``<out>/episodes/state_<id>_rerun_<k>.npz`` with the
-main-camera frames (the reset frame plus one per step), the executed actions, the
-simulator's per-step goal check (``step_success``), and the LIBERO task, trial, and
-init-state ids. ``summary.json`` holds the success rates.
+A policy run makes one pass over the states per ``--seeds`` seed, one rollout per
+state each. A seed sets the LIBERO env seeds and the policy's sampling noise: each
+pass seeds torch, loads the policy and builds the env afresh, so a pass is the same
+in any seed list. Each episode is written to ``<out>/episodes/state_<id>_seed_<s>.npz``
+with the main-camera frames (the reset frame plus one per step), the executed
+actions, the simulator's per-step goal check (``step_success``), and the LIBERO task,
+trial, and init-state ids. ``summary.json`` holds the success rates.
 
 Every episode runs to ``max_episode_steps``, a ``--prefix-real`` replay to the end of
 its actions. ``first_success_step`` marks where it would end with
@@ -29,24 +32,26 @@ its actions. ``first_success_step`` marks where it would end with
 ``--videos-per-task`` writes that many mp4s per task to ``<out>/videos``.
 
 ``--replay-actions <run>`` replays the stored actions of every episode in
-``<run>/episodes`` open loop from the same init state instead of running the policy:
-the replay test for imagined episodes. ``--init-states-dir`` must be the split the
-run started from. ``--part k/n`` takes every n-th job from the k-th, so several
+``<run>/episodes`` open loop from the same init state instead of running the policy,
+at the one seed in ``--seeds``: the replay test for imagined episodes. A replay keeps
+its episode's name and ``seed`` or ``sample``. ``--init-states-dir`` must be the split
+the run started from. ``--part k/n`` takes every n-th job from the k-th, so several
 processes can share one run.
 
 ``--prefix-real <real run>`` replays episodes that start from a real episode's frame
-(``imagine_rollouts.py`` episodes, which record ``anchor_step`` and ``source_rerun``):
-each replays its source episode's actions (the same state, rerun ``source_rerun``,
-in ``<real run>``) up to ``anchor_step``, then its own. LIBERO places the fixtures by
-an env's seed, which the vector env derives from the batch slot, so each episode
-runs in its source's batch slot, with the real run's ``num_envs`` and seed: the
-replayed frames up to ``anchor_step`` then equal the source's, and
-``prefix_max_diff`` records their largest pixel difference. At seed 0 a smaller
-``--num-envs`` replays only the episodes whose source slot is below it, since slot
-``i`` is then seeded ``i`` at any batch size. ``--replay-kept`` replays
-only the episodes that ``export_imagined.py`` datasets kept, each up to its exported
-length. ``success`` is the goal check at any replayed step, the source's steps
-included. With ``--prefix-real``, ``--part`` takes every n-th batch instead of job.
+(``imagine_rollouts.py`` episodes, which record ``anchor_step`` and ``source_seed``):
+each replays its source episode's actions (the same state, seed ``source_seed``, in
+``<real run>``) up to ``anchor_step``, then its own. LIBERO places the fixtures by an
+env's seed, which the vector env derives from the pass seed and the batch slot, so
+each episode runs at its source's seed, in its source's batch slot, with the real
+run's ``num_envs``: the replayed frames up to ``anchor_step`` then equal the
+source's, and ``prefix_max_diff`` records their largest pixel difference. A smaller
+``--num-envs`` works only for sources of seed 0, whose slot ``i`` is seeded ``i`` at
+any batch size, and replays only the episodes whose source slot is below it.
+``--replay-kept`` replays only the episodes that ``export_imagined.py`` datasets kept,
+each up to its exported length. ``success`` is the goal check at any replayed step,
+the source's steps included. With ``--prefix-real``, ``--part`` takes every n-th
+batch instead of job.
 """
 
 import argparse
@@ -63,7 +68,9 @@ from common import (
     load_policy,
     load_records,
     parse_ids,
-    recorded_layout,
+    real_name,
+    recorded_num_envs,
+    run_seeds,
     save_episode,
     write_summary,
 )
@@ -76,6 +83,7 @@ logger = get_logger()
 REPO_PATH = Path(__file__).resolve().parents[2]
 ENV_CFG = REPO_PATH / "examples/embodiment/config/env/libero_spatial.yaml"
 DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
+EPISODE_KEYS = ("seed", "sample")
 
 
 def parse_args() -> argparse.Namespace:
@@ -109,10 +117,10 @@ def parse_args() -> argparse.Namespace:
         help="Task ids, as 'a-b' (inclusive) or a comma list; default: every task.",
     )
     parser.add_argument(
-        "--reruns",
-        type=int,
-        default=1,
-        help="Rollouts per state from this seed; test evaluation runs 1 per seed.",
+        "--seeds",
+        default=None,
+        help="Comma list of seeds, one pass over the states each (default 0); a "
+        "replay takes one. Not with --prefix-real, which runs at each source's seed.",
     )
     parser.add_argument(
         "--num-envs",
@@ -121,7 +129,6 @@ def parse_args() -> argparse.Namespace:
         help="Envs per batch; default 50, or the --prefix-real run's.",
     )
     parser.add_argument("--max-episode-steps", type=int, default=240)
-    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ignore-terminations", action="store_true")
     parser.add_argument("--videos-per-task", type=int, default=0)
     parser.add_argument("--video-fps", type=int, default=20)
@@ -153,11 +160,28 @@ def parse_args() -> argparse.Namespace:
         parser.error("--prefix-real needs --replay-actions.")
     if args.replay_kept and not args.prefix_real:
         parser.error("--replay-kept needs --prefix-real.")
+    if args.prefix_real and args.seeds is not None:
+        parser.error("--prefix-real runs at each source's seed; drop --seeds.")
+    args.seeds = [int(x) for x in (args.seeds or "0").split(",")]
+    if len(set(args.seeds)) != len(args.seeds):
+        parser.error(f"Expected distinct --seeds, got {args.seeds}.")
+    if args.replay_actions and not args.prefix_real and len(args.seeds) != 1:
+        parser.error(f"Expected one seed for --replay-actions, got {args.seeds}.")
     return args
 
 
-def replay_jobs(run: Path, max_episode_steps: int) -> list[tuple]:
-    """``(state_id, task_id, trial_id, rerun, actions)`` of every episode in ``run``."""
+def episode_key(episode, name: str) -> str:
+    """The ``seed`` or ``sample`` field that identifies an episode."""
+    keys = [k for k in EPISODE_KEYS if k in episode]
+    if len(keys) != 1:
+        raise ValueError(
+            f"Expected one of {EPISODE_KEYS} in {name}, found {keys or 'neither'}."
+        )
+    return keys[0]
+
+
+def replay_jobs(run: Path, max_episode_steps: int) -> list[dict]:
+    """Each episode of ``run`` as a job: its ids, ``seed`` or ``sample``, and actions."""
     jobs = []
     for path in sorted((run / "episodes").glob("*.npz")):
         with np.load(path) as episode:
@@ -167,14 +191,13 @@ def replay_jobs(run: Path, max_episode_steps: int) -> list[tuple]:
                     f"Expected {max_episode_steps} actions in {path.name}, got "
                     f"{len(actions)}; anchored episodes replay with --prefix-real."
                 )
+            key = episode_key(episode, path.name)
             jobs.append(
-                (
-                    int(episode["state_id"]),
-                    int(episode["task_id"]),
-                    int(episode["trial_id"]),
-                    int(episode["rerun"]),
-                    actions.astype(np.float32),
-                )
+                {
+                    **{k: int(episode[k]) for k in ("state_id", "task_id", "trial_id")},
+                    key: int(episode[key]),
+                    "actions": actions.astype(np.float32),
+                }
             )
     if not jobs:
         raise FileNotFoundError(f"Expected episodes in {run / 'episodes'}, found none.")
@@ -200,21 +223,26 @@ def kept_lengths(datasets: list[str], rollouts: Path) -> dict[str, int]:
 
 
 def original_slots(real: Path, num_envs: int) -> dict[tuple[int, int], int]:
-    """Batch slot of each ``(state_id, rerun)`` episode in the run ``real``.
+    """Batch slot of each ``(state_id, seed)`` episode in the run ``real``.
 
-    collect_rollouts.py runs its jobs in the order (rerun, trial, task) in batches of
-    ``num_envs``, so a job's slot is its position modulo ``num_envs``:
-    ``(rerun * trials + trial) * tasks + task`` when every task has every trial. The
-    position is the episode's index in ``real``'s recorded ``episodes_list``.
+    A policy run makes one pass per seed in the order of its seeds, each in the
+    order (trial, task) in batches of ``num_envs``, so a job's slot is its position
+    in its pass modulo ``num_envs``. The position comes from ``real``'s recorded
+    ``episodes_list``.
     """
     records = load_records(real)
-    order = [(r["rerun"], r["trial_id"], r["task_id"]) for r in records]
+    seeds = run_seeds(real)
+    order = [(seeds.index(r["seed"]), r["trial_id"], r["task_id"]) for r in records]
     if order != sorted(order):
         raise ValueError(
             f"Expected the episodes of {real} in collect_rollouts.py's job order "
-            "(rerun, trial, task), found another order."
+            f"(seed {seeds}, trial, task), found another order."
         )
-    return {(r["state_id"], r["rerun"]): i % num_envs for i, r in enumerate(records)}
+    position, slots = defaultdict(int), {}
+    for r in records:
+        slots[(r["state_id"], r["seed"])] = position[r["seed"]] % num_envs
+        position[r["seed"]] += 1
+    return slots
 
 
 def prefix_jobs(
@@ -223,9 +251,8 @@ def prefix_jobs(
     lengths: dict[str, int] | None,
     num_envs: int,
     max_episode_steps: int,
-) -> list[tuple]:
-    """``(state_id, task_id, trial_id, rerun, actions, anchor_step, source_rerun,
-    slot)`` of each episode in ``run``, or of each in ``lengths`` cut to its length.
+) -> list[dict]:
+    """Each episode in ``run``, or each in ``lengths`` cut to its length, as a job.
 
     ``actions`` are the source episode's up to the anchor step, then the episode's
     own; ``slot`` is the source's batch slot in ``real``.
@@ -238,41 +265,45 @@ def prefix_jobs(
     jobs = []
     for name in names:
         with np.load(run / "episodes" / f"{name}.npz") as episode:
-            if "anchor_step" not in episode or "source_rerun" not in episode:
+            needed = ("sample", "anchor_step", "source_seed")
+            if any(k not in episode for k in needed):
                 raise ValueError(
-                    f"Expected anchor_step and source_rerun in {name}.npz, as "
-                    "imagine_rollouts.py records them, found none."
+                    f"Expected {needed} in {name}.npz, as imagine_rollouts.py "
+                    f"records them, found {sorted(k for k in needed if k in episode)}."
                 )
-            ids = [int(episode[k]) for k in ("state_id", "task_id", "trial_id")]
-            rerun = int(episode["rerun"])
-            anchor = int(episode["anchor_step"])
-            source_rerun = int(episode["source_rerun"])
+            job = {
+                k: int(episode[k]) for k in ("state_id", "task_id", "trial_id", *needed)
+            }
             own = episode["actions"][: lengths[name] if lengths is not None else None]
-        source = episode_name(ids[0], source_rerun)
+        source = real_name(job["state_id"], job["source_seed"])
         with np.load(real / "episodes" / f"{source}.npz") as episode:
-            prefix = episode["actions"][:anchor]
-        if len(prefix) != anchor:
+            prefix = episode["actions"][: job["anchor_step"]]
+        if len(prefix) != job["anchor_step"]:
             raise ValueError(
-                f"Expected {anchor} actions in {source} for {name}, got {len(prefix)}."
+                f"Expected {job['anchor_step']} actions in {source} for {name}, got "
+                f"{len(prefix)}."
             )
-        actions = np.concatenate([prefix, own]).astype(np.float32)
-        if len(actions) > max_episode_steps:
+        job["actions"] = np.concatenate([prefix, own]).astype(np.float32)
+        if len(job["actions"]) > max_episode_steps:
             raise ValueError(
                 f"Expected at most {max_episode_steps} steps for {name}, got "
-                f"{len(actions)}."
+                f"{len(job['actions'])}."
             )
-        slot = slots[(ids[0], source_rerun)]
-        jobs.append((*ids, rerun, actions, anchor, source_rerun, slot))
+        job["slot"] = slots[(job["state_id"], job["source_seed"])]
+        jobs.append(job)
     return jobs
 
 
-def slot_batches(jobs: list[tuple], num_envs: int) -> list[list]:
-    """Batches of ``num_envs`` slots holding each job in its slot (its last field);
-    empty slots are None. A slot's jobs go longest first, so a batch's jobs have
-    about the same length."""
+def slot_batches(jobs: list[dict], num_envs: int) -> list[list]:
+    """Batches of ``num_envs`` slots holding each job in its ``slot``; empty slots
+    are None. A slot's jobs go longest first, so a batch's jobs have about the same
+    length."""
     queues = defaultdict(list)
-    for job in sorted(jobs, key=lambda job: (-len(job[4]), job[0], job[3])):
-        queues[job[-1]].append(job)
+    order = sorted(
+        jobs, key=lambda job: (-len(job["actions"]), job["state_id"], job["sample"])
+    )
+    for job in order:
+        queues[job["slot"]].append(job)
     num_batches = max(map(len, queues.values()), default=0)
     return [
         [queues[s][b] if b < len(queues[s]) else None for s in range(num_envs)]
@@ -280,7 +311,7 @@ def slot_batches(jobs: list[tuple], num_envs: int) -> list[list]:
     ]
 
 
-def build_env(args: argparse.Namespace):
+def build_env(args: argparse.Namespace, seed: int):
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     cfg = OmegaConf.load(ENV_CFG)
@@ -290,7 +321,7 @@ def build_env(args: argparse.Namespace):
     cfg.use_fixed_reset_state_ids = False
     cfg.max_episode_steps = args.max_episode_steps
     cfg.max_steps_per_rollout_epoch = args.max_episode_steps
-    cfg.seed = args.seed
+    cfg.seed = seed
     cfg.init_states_dir = args.init_states_dir
     cfg.video_cfg.save_video = False
     return LiberoEnv(
@@ -306,7 +337,6 @@ def main() -> None:
     args = parse_args()
     out = Path(args.out)
     (out / "episodes").mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(args.seed)
 
     num_actions = OmegaConf.load(args.model_cfg).num_action_chunks
     if args.max_episode_steps % num_actions != 0:
@@ -318,89 +348,127 @@ def main() -> None:
 
     replay = args.replay_actions is not None
     prefix = args.prefix_real is not None
+    part, num_parts = (int(x) for x in args.part.split("/"))
     if prefix:
         real = Path(args.prefix_real)
-        recorded_envs, seed = recorded_layout(real)
-        if seed not in (None, args.seed):
-            raise ValueError(f"Expected --seed {seed} as in {real}, got {args.seed}.")
+        recorded_envs = recorded_num_envs(real)
         if args.num_envs is None:
             args.num_envs = recorded_envs
-        elif args.num_envs != recorded_envs and not (
-            args.seed == 0 and args.num_envs < recorded_envs
-        ):
+        elif args.num_envs > recorded_envs:
             raise ValueError(
-                f"Expected --num-envs {recorded_envs} as in {real}, or fewer at seed "
-                f"0, got {args.num_envs} at seed {args.seed}."
+                f"Expected --num-envs at most {recorded_envs} as in {real}, got "
+                f"{args.num_envs}."
             )
-    elif args.num_envs is None:
-        args.num_envs = 50
-    env = build_env(args)
-    policy = None if replay else load_policy(args.model_cfg, args.ckpt, num_chunks)
-
-    bins = np.asarray(env.trial_id_bins)
-    trials = parse_ids(args.trials) if args.trials else list(range(bins.max()))
-    tasks = parse_ids(args.tasks) if args.tasks else list(range(len(bins)))
-    starts = np.concatenate([[0], np.cumsum(bins)[:-1]])
-    if prefix:
         run = Path(args.replay_actions)
         lengths = kept_lengths(args.replay_kept, run) if args.replay_kept else None
         jobs = prefix_jobs(run, real, lengths, recorded_envs, args.max_episode_steps)
-        skipped = sum(job[-1] >= args.num_envs for job in jobs)
-        jobs = [job for job in jobs if job[-1] < args.num_envs]
-        if skipped:
+        if args.num_envs < recorded_envs:
+            seeds = sorted({job["source_seed"] for job in jobs})
+            if seeds != [0]:
+                raise ValueError(
+                    f"Expected sources of seed 0 only for --num-envs {args.num_envs} "
+                    f"below {real}'s {recorded_envs}, found seeds {seeds}."
+                )
+            skipped = sum(job["slot"] >= args.num_envs for job in jobs)
+            jobs = [job for job in jobs if job["slot"] < args.num_envs]
             logger.info(
                 f"Skipping {skipped} episodes whose source slot is {args.num_envs} or "
                 f"above"
             )
-    elif replay:
-        jobs = replay_jobs(Path(args.replay_actions), args.max_episode_steps)
-    if replay:
-        for state_id, task, trial, *_ in jobs:
-            if state_id != starts[task] + trial:
-                raise ValueError(
-                    f"Expected state_id {starts[task] + trial} for task {task} trial "
-                    f"{trial} in --init-states-dir, got {state_id}; is it the run's split?"
-                )
+        for job in jobs:
+            job["env_seed"] = job["source_seed"]
+        seeds = sorted({job["env_seed"] for job in jobs})
     else:
+        if args.num_envs is None:
+            args.num_envs = 50
+        seeds = args.seeds
+    if not seeds:
+        raise ValueError("Expected episodes to replay, found none.")
+
+    env = build_env(args, seeds[0])
+    bins = np.asarray(env.trial_id_bins)
+    trials = parse_ids(args.trials) if args.trials else list(range(bins.max()))
+    tasks = parse_ids(args.tasks) if args.tasks else list(range(len(bins)))
+    starts = np.concatenate([[0], np.cumsum(bins)[:-1]])
+    if replay and not prefix:
+        jobs = replay_jobs(Path(args.replay_actions), args.max_episode_steps)
+        for job in jobs:
+            job["env_seed"] = seeds[0]
+    elif not replay:
         jobs = [
-            (int(starts[task] + trial), task, trial, rerun, None)
-            for rerun in range(args.reruns)
+            {
+                "state_id": int(starts[task] + trial),
+                "task_id": task,
+                "trial_id": trial,
+                "seed": seed,
+                "env_seed": seed,
+            }
+            for seed in seeds
             for trial in trials
             for task in tasks
             if trial < bins[task]
         ]
-    part, num_parts = (int(x) for x in args.part.split("/"))
-    if prefix:
-        batches = slot_batches(jobs, args.num_envs)[part::num_parts]
-    else:
+    if replay:
+        for job in jobs:
+            task, trial = job["task_id"], job["trial_id"]
+            if job["state_id"] != starts[task] + trial:
+                raise ValueError(
+                    f"Expected state_id {starts[task] + trial} for task {task} trial "
+                    f"{trial} in --init-states-dir, got {job['state_id']}; is it the "
+                    "run's split?"
+                )
+
+    # Batches of one env seed each, in the order of the seeds.
+    batches = []
+    if not prefix:
         jobs = jobs[part::num_parts]
-        batches = [
-            jobs[start : start + args.num_envs]
-            for start in range(0, len(jobs), args.num_envs)
-        ]
-    num_jobs = sum(job is not None for batch in batches for job in batch)
+    for seed in seeds:
+        seed_jobs = [job for job in jobs if job["env_seed"] == seed]
+        if prefix:
+            batches += [(seed, b) for b in slot_batches(seed_jobs, args.num_envs)]
+        else:
+            batches += [
+                (seed, seed_jobs[start : start + args.num_envs])
+                for start in range(0, len(seed_jobs), args.num_envs)
+            ]
+    if prefix:
+        batches = batches[part::num_parts]
+    num_jobs = sum(job is not None for _, batch in batches for job in batch)
     logger.info(
         f"{num_jobs} episodes ({'replay of ' + args.replay_actions if replay else 'policy'}"
         f"{', after the source actions of ' + args.prefix_real if prefix else ''}, "
-        f"part {args.part}), {len(batches)} batches, {args.num_envs} envs per batch"
+        f"seeds {seeds}, part {args.part}), {len(batches)} batches, "
+        f"{args.num_envs} envs per batch"
     )
 
-    records = []
-    for batch in batches:
+    records, current, policy = [], None, None
+    for seed, batch in batches:
+        if seed != current:
+            # Each seed starts from a fresh env, torch seed and policy, so a pass does
+            # not depend on the seeds before it.
+            if current is not None:
+                env.env.close()
+                env = build_env(args, seed)
+            torch.manual_seed(seed)
+            if not replay:
+                policy = load_policy(args.model_cfg, args.ckpt, num_chunks)
+            current = seed
         first_job = next(job for job in batch if job is not None)
         # The env needs a full batch; empty and padding slots repeat a job and are
         # dropped.
         padded = [job or first_job for job in batch]
         padded += [first_job] * (args.num_envs - len(batch))
         env.is_start = False
-        obs, _ = env.reset(reset_state_ids=np.array([job[0] for job in padded]))
+        obs, _ = env.reset(
+            reset_state_ids=np.array([job["state_id"] for job in padded])
+        )
         batch_chunks = num_chunks
         if replay:
-            longest = max(len(job[4]) for job in padded)
+            longest = max(len(job["actions"]) for job in padded)
             batch_chunks = -(-longest // num_actions)
             stored = np.zeros((len(padded), batch_chunks * num_actions, 7), np.float32)
             for slot, job in enumerate(padded):
-                stored[slot, : len(job[4])] = job[4]
+                stored[slot, : len(job["actions"])] = job["actions"]
         else:
             policy.reset()
 
@@ -430,29 +498,29 @@ def main() -> None:
         for slot, job in enumerate(batch):
             if job is None:
                 continue
-            state_id, task, trial, rerun = job[:4]
-            steps = len(job[4]) if replay else args.max_episode_steps
+            steps = len(job["actions"]) if replay else args.max_episode_steps
             hits = np.flatnonzero(success[slot, :steps])
             first = int(hits[0]) + 1 if len(hits) else -1
+            key = episode_key(job, "a job")
             record = {
-                "state_id": state_id,
-                "task_id": task,
-                "trial_id": trial,
-                "rerun": rerun,
+                "state_id": job["state_id"],
+                "task_id": job["task_id"],
+                "trial_id": job["trial_id"],
+                key: job[key],
                 "task": env.task_descriptions[slot],
                 "success": bool(len(hits)),
                 "first_success_step": first,
                 "success_at_end": bool(steps and success[slot, steps - 1]),
             }
             if prefix:
-                anchor, source_rerun = job[5], job[6]
-                source = episode_name(state_id, source_rerun)
+                anchor = job["anchor_step"]
+                source = real_name(job["state_id"], job["source_seed"])
                 with np.load(real / "episodes" / f"{source}.npz") as episode:
                     expected = episode["frames"][: anchor + 1].astype(np.int16)
                 replayed = frames[slot, : anchor + 1].astype(np.int16)
                 record.update(
                     anchor_step=anchor,
-                    source_rerun=source_rerun,
+                    source_seed=job["source_seed"],
                     slot=slot,
                     prefix_max_diff=int(np.abs(replayed - expected).max()),
                 )
@@ -464,17 +532,14 @@ def main() -> None:
                 step_success=success[slot, :steps],
             )
             records.append(record)
+            task = job["task_id"]
             num_task_videos = sum(
                 1 for r in records[:-1] if r["task_id"] == task and r.get("video")
             )
             if num_task_videos < args.videos_per_task:
+                outcome = "success" if record["success"] else "fail"
                 video = (
-                    out
-                    / "videos"
-                    / (
-                        f"task_{task}_state_{state_id:03d}_rerun_{rerun}_"
-                        f"{'success' if record['success'] else 'fail'}.mp4"
-                    )
+                    out / "videos" / f"task_{task}_{episode_name(record)}_{outcome}.mp4"
                 )
                 video.parent.mkdir(exist_ok=True)
                 imageio.mimwrite(video, frames[slot, : steps + 1], fps=args.video_fps)
@@ -492,11 +557,10 @@ def main() -> None:
         replay_kept=args.replay_kept,
         part=args.part,
         num_envs=args.num_envs,
-        seed=args.seed,
+        seeds=seeds,
         model_cfg=os.path.abspath(args.model_cfg),
         init_states_dir=args.init_states_dir,
         trials=trials,
-        reruns=args.reruns,
     )
     logger.info(
         f"Success rate {summary['success_rate']:.3f} over {len(records)} episodes "

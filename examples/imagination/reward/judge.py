@@ -31,7 +31,8 @@ from examples.imagination.reward import MODELS, chosen_model, get_model_class, l
 from examples.imagination.reward.data import write_jsonl
 from examples.imagination.reward.model import BaseRewardModel
 
-RECORD_KEYS = ("state_id", "task_id", "trial_id", "rerun", "task")
+RECORD_KEYS = ("state_id", "task_id", "trial_id", "task")
+EPISODE_KEYS = ("seed", "sample")
 
 
 def parse_model_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -78,7 +79,8 @@ def judge_episodes(
     rows = []
     for path, scores in zip(paths, model.score(paths)):
         with np.load(path) as episode:
-            record = {k: episode[k].item() for k in RECORD_KEYS}
+            keys = [*RECORD_KEYS, *(k for k in EPISODE_KEYS if k in episode)]
+            record = {k: episode[k].item() for k in keys}
         steps, probs = scores.pop("steps"), scores.pop("success_prob")
         rows.append(
             {

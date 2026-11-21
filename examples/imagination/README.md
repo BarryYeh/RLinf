@@ -27,7 +27,7 @@ flowchart LR
 
 | Step | Does | Files |
 |---|---|---|
-| 1. Real rollouts | Run the current policy in LIBERO on imagination states (K reruns). Keep successes and failures; save init id, actions, frames, and sim success. Feeds WM fine-tuning and reward calibration. | `collect_rollouts.py` |
+| 1. Real rollouts | Run the current policy in LIBERO on imagination states, one rollout per state for each real seed. Keep successes and failures; save init id, actions, frames, and sim success. Feeds WM fine-tuning and reward calibration. | `collect_rollouts.py` |
 | 2. WM fine-tuning | Fine-tune OpenSora on step-1 rollouts so it matches LIBERO and the current policy (as in WMPO). Measure dynamics error with open-loop replay each iteration. | [RLinf/opensora](https://github.com/RLinf/opensora); monitor: `imagine_rollouts.py --mode replay`, `wm_fidelity.py` |
 | 3. Imagination | From each imagination state's real reset frame, roll the policy N times in the WM (closed loop). Limit the horizon to where the WM stays reliable. | `imagine_rollouts.py` |
 | 4. Score and filter | Success calls of the DINO head (Robometer with `JUDGE_HEAD=`): 3 scores in a row with prob > 0.5; then within-group top-k. Empty groups contribute nothing. | `reward/judge.py`, `export_imagined.py` |
@@ -104,7 +104,7 @@ The stock WM's bundled init frames are not keyed to these states; `imagine_rollo
 
 `run_protocol.sh` runs one experiment end to end with fixed settings, so two runs differ only in the settings recorded in their `protocol.json`.
 It starts from the base policy (ep1 @ 30k) and the stock WM, and compares three arms on the test states: **Base**, **Demos only**, and **Demos + imagined**.
-The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1` as the validation run (`VAL_REAL`).
+The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1_seeds` as the validation run (`VAL_REAL`).
 Demos + imagined applies the ranking of targeted imagination (8 rollouts per state, top 4) to every task, as broad imagination does, so it changes only task coverage against targeted imagination.
 The chunk-level arm, the oracle arm, and WM fine-tuning are not part of it.
 
@@ -114,7 +114,7 @@ bash examples/imagination/run_protocol.sh ~/datastorage/runs/imagination/protoco
 
 ```mermaid
 flowchart TD
-  RE["real: base policy in LIBERO<br/>300 imagination states x K=4"] --> AN["anchors: failure start points<br/>(ANCHOR_METHOD, e.g. rnd_oe)"]
+  RE["real: base policy in LIBERO<br/>300 imagination states x 4 seeds"] --> AN["anchors: failure start points<br/>(ANCHOR_METHOD, e.g. rnd_oe)"]
   AN --> AR["anchor_report"]
   RE --> IM["imagine: N=8 WM rollouts per state<br/>from anchors or the reset frame"]
   AN --> IM
@@ -127,7 +127,7 @@ flowchart TD
   BA[("base policy<br/>ep1 @30k")] --> EB["eval_base<br/>one pass per test seed"]
   SD --> ED["eval_demos<br/>every SFT run x every test seed"]
   SI --> EI["eval_imagined<br/>every SFT run x every test seed"]
-  VA[("real_val_ep1")] --> MO["monitor: WM replay<br/>of the validation run"]
+  VA[("real_val_ep1_seeds")] --> MO["monitor: WM replay<br/>of the validation run"]
   EB --> RP["report: SR at any step, per SFT and test seed,<br/>paired bootstrap over states"]
   ED --> RP
   EI --> RP
@@ -138,7 +138,7 @@ flowchart TD
 
 | Stage | Does | Settings | Time |
 |---|---|---|---|
-| `real` | Base policy in LIBERO on the imagination states | 4 reruns per state (1,200 episodes) | ~2 h |
+| `real` | Base policy in LIBERO on the imagination states, one pass per seed into `episodes/state_<id>_seed_<s>.npz` | `REAL_SEEDS` 0,1,2,42 (1,200 episodes) | ~1.6 h |
 | `anchors` | Only with `ANCHOR_METHOD` set: [failure anchors](#failure-anchors) from the real run | `rnd_oe` recommended; 6-chunk sums, per-step threshold at the 90th percentile, first crossing, 16-step lead | — |
 | `anchor_report` | Only with `ANCHOR_METHOD` set: `anchor_report.md`, the anchors' alarm rates (TPR, TNR, FPR, FNR), median anchor, and states from anchor / reset, all tasks and per task (`anchor/compare_anchors.py --report`) | — | seconds |
 | `imagine` | Base policy closed loop in the WM from each state's real reset frame | 8 rollouts per state (2,400 episodes), 4 parallel parts, part p on GPU p % `NGPU` | ~8.5 h on 2 GPUs |
@@ -150,9 +150,9 @@ flowchart TD
 | `monitor` | Open-loop disagreement on the validation run, judged on both sides | — | ~3 h |
 | `report` | `report.md` in the format of [Reporting results](#reporting-results), plus kept data, anchor detection, the kept data's replay, and disagreement per task | — | minutes |
 
-Settings are environment variables with the defaults above (`K`, `N`, `KEEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
-A rerun with the same run directory skips finished stages (`<stage>.done`) and refuses changed settings.
-`BASE_EVAL` reuses a finished test evaluation of the base policy instead of rerunning it.
+Settings are environment variables with the defaults above (`REAL_SEEDS`, `N`, `KEEP`, `ANCHOR_METHOD`, `ANCHOR_ARGS`, `JUDGE_HEAD`, `SEED`, checkpoints, and paths; see the script header).
+Running again with the same run directory skips finished stages (`<stage>.done`) and refuses changed settings.
+`BASE_EVAL` reuses a finished test evaluation of the base policy instead of running it again.
 
 ## Method
 
@@ -170,8 +170,8 @@ The simulator already says which real episodes failed; the anchor only has to sa
 4. **Alarm.** A method's ratio is its sum over its threshold, so 1 is at threshold for every method; with several methods, `--combine and` (FIPER's detector) takes the smallest ratio and `or` the largest.
    A failed episode's alarm is the first chunk where the ratio exceeds 1.
 5. **Anchor.** `--lead` steps before the alarm, at most step `--max-anchor`; without an alarm, `--lead` steps before the episode's largest ratio.
-6. **Imagine.** Each state's start points are its failed episodes at their anchors, or its reset frame when no rerun failed.
-   Imagined rerun \(k\) starts from point \(k\) modulo their number and runs to step 240 of the real episode.
+6. **Imagine.** Each state's start points are its failed episodes at their anchors, or the reset frame of its first-seed episode when none failed.
+   Imagined sample \(k\) (`state_<id>_sample_<k>.npz`) starts from point \(k\) modulo their number and runs to step 240 of the real episode.
    Judge, export and SFT are unchanged.
 
 | `--method` | Score | Options |
@@ -247,6 +247,7 @@ Ask the project owner before changing any of these.
 - **Task coverage.** Imagine and curate data from every task.
   Each task's open-loop disagreement rate is monitored, not used to choose which tasks to imagine.
 - **Evaluation.** Report SR on the 500 test states, one rollout per state for each of the test seeds 0, 1, 42 (150 episodes per task per model). A test seed sets the LIBERO env seeds and the policy's sampling noise.
+- **Real rollouts.** Collect real rollouts as one pass per seed, one rollout per state each (real seeds 0, 1, 2, 42 on the imagination states). An episode is named by its state and seed (`state_<id>_seed_<s>`), an imagined one by its state and sample (`state_<id>_sample_<k>`); runs with reruns are not read.
 - **Training seeds.** Train each SFT arm with the SFT seeds 1000, 42, 1001 (`actor.seed`) on the same data, and evaluate every run on all test seeds.
 - **Filtering.** An absolute success floor, then within-group top-k: 8 imagined rollouts per state, keeping the 4 judged successes with the highest mean score.
   Never rank alone, because the best of an all-failure group is still a failure.

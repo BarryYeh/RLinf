@@ -35,7 +35,8 @@ its largest ratio.
 Writes ``--out`` (``anchors.json``): the methods and settings, the thresholds per
 method and task, one row per episode (raw scores, ratio, alarm, anchor), and
 ``sources``, each state's start points for ``imagine_rollouts.py --anchors``: its
-failed episodes at their anchors, or rerun 0 at step 0 when no rerun failed.
+failed episodes at their anchors, or the episode of the real run's first seed at step
+0 when none failed.
 """
 
 import argparse
@@ -49,14 +50,14 @@ from omegaconf import OmegaConf
 
 from rlinf.utils.logging import get_logger
 
-from ..common import episode_name
+from ..common import episode_name, run_seeds
 from .score import SCORES, AnchorScore, RealRun
 
 logger = get_logger()
 
 REPO_PATH = Path(__file__).resolve().parents[3]
 DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
-RECORD_FIELDS = ("state_id", "task_id", "rerun", "success", "first_success_step")
+RECORD_FIELDS = ("state_id", "task_id", "seed", "success", "first_success_step")
 SETTINGS = (
     "agg_window",
     "threshold",
@@ -232,7 +233,7 @@ def select(
     for i, record in enumerate(run.records):
         alarm = first_alarm(ratio[i] > 1)
         entry = {
-            "episode": episode_name(record["state_id"], record["rerun"]),
+            "episode": episode_name(record),
             **{k: record[k] for k in RECORD_FIELDS},
             "scores": {
                 name: [round(float(v), 5) for v in raw[i]]
@@ -251,12 +252,13 @@ def select(
             anchor = int(np.clip(anchor_chunk * chunk - args.lead, 0, args.max_anchor))
             entry["anchor_step"], entry["anchor_reason"] = anchor, reason
             sources[record["state_id"]].append(
-                {"rerun": record["rerun"], "anchor_step": anchor}
+                {"seed": record["seed"], "anchor_step": anchor}
             )
         rows.append(entry)
+    first_seed = run_seeds(run.path)[0]
     for record in run.records:
         if record["state_id"] not in sources:
-            sources[record["state_id"]] = [{"rerun": 0, "anchor_step": 0}]
+            sources[record["state_id"]] = [{"seed": first_seed, "anchor_step": 0}]
     return taus, rows, sources
 
 

@@ -25,20 +25,22 @@ model's condition window and the policy's frame history as they were when the re
 episode reached that step. A start fewer frames after the reset than a window holds
 repeats the reset frame for the missing ones.
 
-``--mode policy`` runs the policy closed loop in the world model, ``--reruns`` times
-per state, from the state's rerun 0. With ``--anchors`` each state instead has a list
-of start points, each a real rerun and its own anchor step, and imagined rerun ``k``
-starts from point ``k`` modulo their number. ``--mode replay`` feeds each real
-episode's actions to the world model open loop, starting from that episode's own
-frame; it measures the dynamics without the policy reacting to generated frames.
-Without ``--anchors`` it replays reruns ``0`` to ``--reruns - 1`` from the reset
-frame; with them it replays each failed episode from its own anchor.
+``--mode policy`` runs the policy closed loop in the world model, ``--samples`` times
+per state, from the state's episode of the real run's first seed. With ``--anchors``
+each state instead has a list of start points, each a real episode's seed and its own
+anchor step, and sample ``k`` starts from point ``k`` modulo their number. Each sample
+is written to ``<out>/episodes/state_<id>_sample_<k>.npz``. ``--mode replay`` feeds
+each real episode's actions to the world model open loop, starting from that
+episode's own frame; it measures the dynamics without the policy reacting to
+generated frames. Without ``--anchors`` it replays every real episode from the reset
+frame; with them it replays each failed episode from its own anchor. A replay keeps
+its real episode's name, ``state_<id>_seed_<s>.npz``.
 
-Each episode is written to ``<out>/episodes/state_<id>_rerun_<k>.npz`` with the
-generated frames (the initial frame plus one per step), the actions, the world
-model's reward-model success probability (``rm_reward``) and call (``step_success``:
-``rm_reward >= --success-threshold``), ``anchor_step``, ``source_rerun`` (the real
-rerun it starts from), and the LIBERO task, trial and init-state ids.
+Each episode holds the generated frames (the initial frame plus one per step), the
+actions, the world model's reward-model success probability (``rm_reward``) and call
+(``step_success``: ``rm_reward >= --success-threshold``), ``anchor_step``,
+``source_seed`` (the seed of the real episode it starts from), and the LIBERO task,
+trial and init-state ids.
 ``summary.json`` holds the success rates. Run it in the OpenSora environment.
 """
 
@@ -50,10 +52,12 @@ from pathlib import Path
 import numpy as np
 import torch
 from common import (
-    episode_name,
+    imagined_name,
     load_policy,
     load_records,
     parse_ids,
+    real_name,
+    run_seeds,
     save_episode,
     write_summary,
 )
@@ -71,10 +75,9 @@ RECORD_KEYS = (
     "state_id",
     "task_id",
     "trial_id",
-    "rerun",
     "task",
     "anchor_step",
-    "source_rerun",
+    "source_seed",
     "success",
     "first_success_step",
     "success_at_end",
@@ -108,10 +111,10 @@ def parse_args() -> argparse.Namespace:
         "state the trial and task filters keep.",
     )
     parser.add_argument(
-        "--reruns",
+        "--samples",
         type=int,
         default=1,
-        help="Rollouts per state in policy mode; real reruns replayed in replay mode.",
+        help="Imagined rollouts per state in policy mode; unused in replay mode.",
     )
     parser.add_argument(
         "--anchors",
@@ -141,7 +144,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_anchors(path: str, states: list[int]) -> dict[int, list[tuple[int, int]]]:
-    """Each state's ``(real rerun, anchor step)`` start points from ``path``."""
+    """Each state's ``(real seed, anchor step)`` start points from ``path``."""
     sources = json.loads(Path(path).read_text())["sources"]
     missing = [s for s in states if str(s) not in sources]
     if missing:
@@ -149,17 +152,15 @@ def load_anchors(path: str, states: list[int]) -> dict[int, list[tuple[int, int]
             f"Expected start points for every state in {path}, found none for "
             f"states {missing}."
         )
-    return {
-        s: [(e["rerun"], e["anchor_step"]) for e in sources[str(s)]] for s in states
-    }
+    return {s: [(e["seed"], e["anchor_step"]) for e in sources[str(s)]] for s in states}
 
 
 def load_episode_anchors(path: str, states: set[int]) -> dict[tuple[int, int], int]:
     """Each anchored (failed) episode of ``states`` in ``path``, as
-    ``(state_id, rerun)``, and its anchor step."""
+    ``(state_id, seed)``, and its anchor step."""
     rows = json.loads(Path(path).read_text())["episodes"]
     return {
-        (r["state_id"], r["rerun"]): r["anchor_step"]
+        (r["state_id"], r["seed"]): r["anchor_step"]
         for r in rows
         if r["anchor_step"] is not None and r["state_id"] in states
     }
@@ -168,7 +169,7 @@ def load_episode_anchors(path: str, states: set[int]) -> dict[tuple[int, int], i
 def write_init_frames(
     real: Path, anchors: dict[tuple[int, int], int], out: Path, num_frames: int
 ) -> dict[tuple[int, int], int]:
-    """Write one trajectory per ``(state_id, rerun)`` source episode: its last
+    """Write one trajectory per ``(state_id, seed)`` source episode: its last
     ``num_frames`` frames up to and including the one at its anchor step.
 
     Returns each source's index in the world model's dataset, which lists the
@@ -178,8 +179,8 @@ def write_init_frames(
     init_dir.mkdir(parents=True, exist_ok=True)
     for stale in init_dir.glob("*.npy"):
         stale.unlink()
-    for (state_id, rerun), anchor in anchors.items():
-        name = episode_name(state_id, rerun)
+    for (state_id, seed), anchor in anchors.items():
+        name = real_name(state_id, seed)
         with np.load(real / "episodes" / f"{name}.npz") as episode:
             task = str(episode["task"])
             trajectory = [
@@ -200,7 +201,7 @@ def write_init_frames(
         )
     names = sorted(str(p) for p in init_dir.glob("*.npy"))
     return {
-        src: names.index(str(init_dir / f"{episode_name(*src)}.npy")) for src in anchors
+        src: names.index(str(init_dir / f"{real_name(*src)}.npy")) for src in anchors
     }
 
 
@@ -211,9 +212,9 @@ def past_frames(
     anchor, oldest first, one chunk apart; before the reset frame it saw the reset
     frame."""
     rows = []
-    for (state_id, rerun), anchor in sources:
+    for (state_id, seed), anchor in sources:
         steps = [max(anchor - CHUNK * k, 0) for k in range(num_past, 0, -1)]
-        with np.load(real / "episodes" / f"{episode_name(state_id, rerun)}.npz") as ep:
+        with np.load(real / "episodes" / f"{real_name(state_id, seed)}.npz") as ep:
             rows.append(ep["frames"][steps])
     return torch.from_numpy(np.stack(rows))
 
@@ -263,13 +264,14 @@ def main() -> None:
     trials = parse_ids(args.trials) if args.trials else None
     tasks = parse_ids(args.tasks) if args.tasks else None
     state_ids = parse_ids(args.states) if args.states else None
-    meta = {
-        r["state_id"]: (r["task_id"], r["trial_id"], r["task"])
+    records = [
+        r
         for r in load_records(real)
         if (trials is None or r["trial_id"] in trials)
         and (tasks is None or r["task_id"] in tasks)
         and (state_ids is None or r["state_id"] in state_ids)
-    }
+    ]
+    meta = {r["state_id"]: (r["task_id"], r["trial_id"], r["task"]) for r in records}
 
     def horizon(anchor: int) -> int:
         """Steps imagined from a start at real step ``anchor``: whole chunks."""
@@ -279,26 +281,35 @@ def main() -> None:
         return chunks * CHUNK
 
     states = sorted(meta)
-    jobs = [(s, k) for k in range(args.reruns) for s in states]
-    # Each job's (real rerun, anchor step): with --anchors the state's start points
-    # in turn, or in replay mode each failed episode at its anchor; else the reset
-    # frame of rerun 0 (policy) or of the replayed episode itself.
-    if args.anchors and args.mode == "replay":
+    # A job is (state_id, sample) in policy mode and the replayed real episode's
+    # (state_id, seed) in replay mode. Its start is a real episode's (seed, anchor
+    # step): with --anchors the state's start points in turn, or in replay mode each
+    # failed episode at its anchor; else the reset frame of the first seed's episode
+    # (policy) or of the replayed episode itself.
+    key = "sample" if args.mode == "policy" else "seed"
+    name_of = imagined_name if args.mode == "policy" else real_name
+    if args.mode == "policy":
+        jobs = [(s, k) for k in range(args.samples) for s in states]
+        if args.anchors:
+            points = load_anchors(args.anchors, states)
+            start = {(s, k): points[s][k % len(points[s])] for s, k in jobs}
+        else:
+            first_seed = run_seeds(real)[0]
+            start = dict.fromkeys(jobs, (first_seed, 0))
+    elif args.anchors:
         anchored = load_episode_anchors(args.anchors, set(states))
         jobs = sorted(anchored)
         start = {job: (job[1], anchored[job]) for job in jobs}
-    elif args.anchors:
-        points = load_anchors(args.anchors, states)
-        start = {(s, k): points[s][k % len(points[s])] for s, k in jobs}
     else:
-        start = {(s, k): (0 if args.mode == "policy" else k, 0) for s, k in jobs}
+        jobs = sorted((r["state_id"], r["seed"]) for r in records)
+        start = {job: (job[1], 0) for job in jobs}
     for job, (_, anchor) in start.items():
         if not 0 <= anchor <= args.max_episode_steps - CHUNK:
             raise ValueError(
                 f"Expected anchor steps in [0, {args.max_episode_steps - CHUNK}], so "
-                f"that a {CHUNK}-step chunk fits, got {anchor} for {episode_name(*job)}."
+                f"that a {CHUNK}-step chunk fits, got {anchor} for {name_of(*job)}."
             )
-    anchors = {(s, r): a for (s, _), (r, a) in start.items()}
+    anchors = {(s, seed): a for (s, _), (seed, a) in start.items()}
     cfg = env_config(args, out / "init_frames", args.max_episode_steps)
     dataset_index = write_init_frames(
         real, anchors, out, cfg.world_model_cfg.condition_frame_length
@@ -306,26 +317,26 @@ def main() -> None:
     num_episodes = len(jobs)
     steps = sorted({a for _, a in start.values()})
     logger.info(
-        f"{args.mode}: {num_episodes} episodes from {len(states)} states x "
-        f"{args.reruns} reruns from {len(anchors)} real episodes at steps "
+        f"{args.mode}: {num_episodes} episodes from {len(states)} states "
+        f"from {len(anchors)} real episodes at steps "
         f"{steps[0]}-{steps[-1]}, {args.num_envs} envs per batch"
     )
-    # Episodes a previous run of the same command saved are kept, not rerun.
+    # Episodes a previous run of the same command saved are kept, not run again.
     results = []
     for job in jobs:
-        path = out / "episodes" / f"{episode_name(*job)}.npz"
+        path = out / "episodes" / f"{name_of(*job)}.npz"
         if path.exists():
             with np.load(path) as episode:
-                record = {k: episode[k].item() for k in RECORD_KEYS}
-            found = (record["source_rerun"], record["anchor_step"])
+                record = {k: episode[k].item() for k in (*RECORD_KEYS, key)}
+            found = (record["source_seed"], record["anchor_step"])
             if found != start[job]:
                 raise ValueError(
-                    f"Expected saved {path.name} to start from (rerun, step) "
+                    f"Expected saved {path.name} to start from (seed, step) "
                     f"{start[job]}, found {found}; use a new --out."
                 )
             results.append(record)
     if results:
-        done = {(r["state_id"], r["rerun"]) for r in results}
+        done = {(r["state_id"], r[key]) for r in results}
         jobs = [job for job in jobs if job not in done]
         logger.info(f"Kept {len(results)} saved episodes, {len(jobs)} to run")
     # Sorted by anchor step, a batch's episodes have about the same length.
@@ -356,8 +367,8 @@ def main() -> None:
             # ends; zeros fill the rest, and those steps are cut when it is saved.
             real_actions = None
             for slot, job in enumerate(padded):
-                rerun, anchor = start[job]
-                name = episode_name(job[0], rerun)
+                seed, anchor = start[job]
+                name = real_name(job[0], seed)
                 with np.load(real / "episodes" / f"{name}.npz") as ep:
                     taken = ep["actions"][anchor : anchor + num_chunks * CHUNK]
                 if real_actions is None:
@@ -392,9 +403,9 @@ def main() -> None:
         frames = np.concatenate(frames, axis=1)  # [B, T + 1, H, W, 3]
         actions = np.concatenate(actions, axis=1)  # [B, T, 7]
         rm_reward = np.concatenate(rm_reward, axis=1)  # [B, T]
-        for slot, (state_id, rerun) in enumerate(batch):
+        for slot, (state_id, index) in enumerate(batch):
             task_id, trial_id, task = meta[state_id]
-            source_rerun, anchor = start[(state_id, rerun)]
+            source_seed, anchor = start[(state_id, index)]
             length = horizon(anchor)
             step_success = rm_reward[slot, :length] >= args.success_threshold
             hits = np.flatnonzero(step_success)
@@ -402,10 +413,10 @@ def main() -> None:
                 "state_id": state_id,
                 "task_id": task_id,
                 "trial_id": trial_id,
-                "rerun": rerun,
+                key: index,
                 "task": task,
                 "anchor_step": anchor,
-                "source_rerun": source_rerun,
+                "source_seed": source_seed,
                 "success": bool(len(hits)),
                 "first_success_step": int(hits[0]) + 1 if len(hits) else -1,
                 "success_at_end": bool(step_success[-1]),
@@ -433,7 +444,7 @@ def main() -> None:
         wm_ckpt=os.path.abspath(args.wm_ckpt),
         ckpt=os.path.abspath(args.ckpt) if args.ckpt else None,
         model_cfg=os.path.abspath(args.model_cfg),
-        reruns=args.reruns,
+        samples=args.samples if args.mode == "policy" else None,
         anchors=os.path.abspath(args.anchors) if args.anchors else None,
         max_chunks=args.max_chunks,
         success_threshold=args.success_threshold,

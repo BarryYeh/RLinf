@@ -17,10 +17,14 @@
 A rollout run is a directory with ``episodes/<episode_name>.npz`` (one per episode,
 holding its arrays and its record fields) and ``summary.json`` (success rates and
 ``episodes_list``, the records).
+
+An episode is identified by its init state and one more field: ``seed`` for a LIBERO
+policy rollout (the seed of its pass over the states) and for a world-model replay of
+one, ``sample`` for an imagined rollout (its index among the state's samples) and for
+a LIBERO replay of one.
 """
 
 import json
-import re
 from pathlib import Path
 
 import numpy as np
@@ -34,8 +38,24 @@ def parse_ids(spec: str) -> list[int]:
     return [int(x) for x in spec.split(",")]
 
 
-def episode_name(state_id: int, rerun: int) -> str:
-    return f"state_{state_id:03d}_rerun_{rerun}"
+def real_name(state_id: int, seed: int) -> str:
+    return f"state_{state_id:03d}_seed_{seed}"
+
+
+def imagined_name(state_id: int, sample: int) -> str:
+    return f"state_{state_id:03d}_sample_{sample}"
+
+
+def episode_name(record: dict) -> str:
+    """The file name of ``record``'s episode, from its ``seed`` or ``sample``."""
+    if ("seed" in record) == ("sample" in record):
+        raise ValueError(
+            f"Expected exactly one of seed and sample in an episode record, got "
+            f"{sorted(record)}."
+        )
+    if "sample" in record:
+        return imagined_name(record["state_id"], record["sample"])
+    return real_name(record["state_id"], record["seed"])
 
 
 def load_policy(model_cfg: str, ckpt: str, num_chunks_per_episode: int):
@@ -54,7 +74,7 @@ def load_policy(model_cfg: str, ckpt: str, num_chunks_per_episode: int):
 
 def save_episode(out: Path, record: dict, **arrays: np.ndarray) -> None:
     np.savez_compressed(
-        out / "episodes" / f"{episode_name(record['state_id'], record['rerun'])}.npz",
+        out / "episodes" / f"{episode_name(record)}.npz",
         **arrays,
         **{k: np.asarray(v) for k, v in record.items()},
     )
@@ -91,25 +111,20 @@ def load_records(run: Path) -> list[dict]:
     return json.loads(path.read_text())["episodes_list"]
 
 
-def recorded_layout(run: Path) -> tuple[int, int | None]:
-    """``num_envs`` and ``seed`` of a ``collect_rollouts.py`` run.
+def recorded_num_envs(run: Path) -> int:
+    """``num_envs`` of a ``collect_rollouts.py`` run, from its ``summary.json``."""
+    summary = json.loads((Path(run) / "summary.json").read_text())
+    if "num_envs" not in summary:
+        raise ValueError(f"Expected num_envs in {run}/summary.json, found none.")
+    return summary["num_envs"]
 
-    Both come from ``summary.json``. For a run whose summary does not record them,
-    ``num_envs`` comes from the "<n> envs per batch" line of its log (``<run>.log`` or
-    ``<run>/*.log``) and the seed is None.
-    """
-    run = Path(run)
-    summary = json.loads((run / "summary.json").read_text())
-    if "num_envs" in summary:
-        return summary["num_envs"], summary.get("seed")
-    logs = [run.parent / f"{run.name}.log", *sorted(run.glob("*.log"))]
-    found = set()
-    for log in filter(Path.is_file, logs):
-        text = log.read_text(errors="replace")
-        found |= {int(n) for n in re.findall(r"(\d+) envs per batch", text)}
-    if len(found) != 1:
+
+def run_seeds(run: Path) -> list[int]:
+    """The seeds of a ``collect_rollouts.py`` policy run, in the order it ran them."""
+    seeds = json.loads((Path(run) / "summary.json").read_text()).get("seeds")
+    if not seeds:
         raise ValueError(
-            f"Expected one 'envs per batch' value in the logs of {run} "
-            f"({', '.join(map(str, logs))}), found {sorted(found) or 'none'}."
+            f"Expected the seeds of a seed-based collect_rollouts.py run in "
+            f"{run}/summary.json, found none; runs with reruns are not supported."
         )
-    return found.pop(), summary.get("seed")
+    return seeds

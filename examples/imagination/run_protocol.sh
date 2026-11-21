@@ -15,7 +15,7 @@
 
 # One run of the imagination SFT protocol (README "Protocol"), resumable.
 #
-#   real           the base policy on the imagination states, K reruns
+#   real           the base policy on the imagination states, one pass per REAL_SEEDS seed
 #   anchors        with ANCHOR_METHOD set, start points shortly before each real failure
 #   anchor_report  with ANCHOR_METHOD set, anchor_report.md: alarm rates (TPR, TNR,
 #                  FPR, FNR), median anchor, states from anchor / reset, per task
@@ -50,8 +50,8 @@ WM_CKPT=${WM_CKPT:-$DS/models/RLinf-OpenSora-LIBERO-Spatial}
 STATES=${STATES:-$DS/datasets/libero_spatial_states}
 DEMOS=${DEMOS:-$DS/datasets/libero}
 DEMOS_PER_TASK=${DEMOS_PER_TASK:-1}
-VAL_REAL=${VAL_REAL:-$DS/datasets/dream/real/real_val_ep1}
-K=${K:-4}
+VAL_REAL=${VAL_REAL:-$DS/datasets/dream/real/real_val_ep1_seeds}
+REAL_SEEDS=${REAL_SEEDS:-0,1,2,42}  # real rollout seeds, one rollout per imagination state each
 N=${N:-8}
 KEEP=${KEEP:-4}
 ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = start every imagined episode from its reset frame
@@ -76,7 +76,7 @@ ROBOMETER_VENV=${ROBOMETER_VENV:-$DS/venvs/robometer}
 export HF_HOME=${HF_HOME:-$DS/cache/huggingface}
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$REPO
 CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
-SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL K N KEEP
+SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL REAL_SEEDS N KEEP
   SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
 [ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_ARGS)
@@ -145,7 +145,7 @@ collect() {  # collect <ckpt> <out> <collect_rollouts args...>
 
 real() {
   collect "$BASE_CKPT" "$RUN/real" --init-states-dir "$STATES/imagination" \
-    --seed "$SEED" --reruns "$K" ${TRIALS:+--trials "$TRIALS"}
+    --seeds "$REAL_SEEDS" ${TRIALS:+--trials "$TRIALS"}
 }
 
 select_anchors() {
@@ -184,7 +184,7 @@ for p in range(parts):
     CUDA_VISIBLE_DEVICES=$((p % NGPU)) "$OPENSORA_VENV/bin/python" \
       "$IMAGINATION/imagine_rollouts.py" --mode policy \
       --real "$RUN/real" --wm-ckpt "$WM_CKPT" --ckpt "$BASE_CKPT" --model-cfg "$MODEL_CFG" \
-      --out "$RUN/imagined/part_$p" --trials "${trials[$p]}" --reruns "$N" \
+      --out "$RUN/imagined/part_$p" --trials "${trials[$p]}" --samples "$N" \
       "${start[@]}" --num-envs 10 --seed $((SEED + p)) --no-fused-kernels \
       > "$RUN/imagined/part_$p.log" 2>&1 &
     pids+=($!)
@@ -210,7 +210,7 @@ export_kept() {
 replay_kept() {
   local envs n p pids=() parts=() out=$RUN/replay_kept
   envs=$($PY -c "import sys; sys.path.insert(0, '$IMAGINATION')
-from common import recorded_layout; print(recorded_layout('$RUN/real')[0])") || return 1
+from common import recorded_num_envs; print(recorded_num_envs('$RUN/real'))") || return 1
   n=$((ENV_BUDGET / envs))
   if [ "$n" -lt 1 ]; then
     log "Expected ENV_BUDGET at least the real run's $envs envs per batch, got $ENV_BUDGET."
@@ -222,7 +222,7 @@ from common import recorded_layout; print(recorded_layout('$RUN/real')[0])") || 
     $PY "$IMAGINATION/collect_rollouts.py" --replay-actions "$RUN/imagined/all" \
       --prefix-real "$RUN/real" --replay-kept "$RUN"/lerobot_imagined/task_* \
       --model-cfg "$MODEL_CFG" --init-states-dir "$STATES/imagination" \
-      --out "$out/part_$p" --part "$p/$n" --ignore-terminations --seed "$SEED" \
+      --out "$out/part_$p" --part "$p/$n" --ignore-terminations \
       > "$out/part_$p.log" 2>&1 &
     pids+=($!)
     parts+=("$out/part_$p")
@@ -282,7 +282,7 @@ test_eval() {  # test_eval <name> <ckpt>: <RUN>/eval/<name>/seed_<s> per test se
   mkdir -p "$out"
   for s in ${TEST_SEEDS//,/ }; do
     [ -f "$out/seed_$s/summary.json" ] && continue
-    collect "$2" "$out/seed_$s" --seed "$s" --reruns 1 ${TEST_TRIALS:+--trials "$TEST_TRIALS"} \
+    collect "$2" "$out/seed_$s" --seeds "$s" ${TEST_TRIALS:+--trials "$TEST_TRIALS"} \
       || return 1
   done
 }
@@ -294,7 +294,6 @@ monitor() {
   cp "$VAL_REAL/summary.json" "$m/real/summary.json"
   "$OPENSORA_VENV/bin/python" "$IMAGINATION/imagine_rollouts.py" --mode replay \
     --real "$m/real" --wm-ckpt "$WM_CKPT" --out "$m/replay" \
-    --reruns "$($PY -c "import json; print(json.load(open('$m/real/summary.json'))['reruns'])")" \
     --num-envs 10 --seed "$SEED" --no-fused-kernels \
     > "$m/replay.log" 2>&1 || return 1
   judge "$m/real" && judge "$m/replay" || return 1
