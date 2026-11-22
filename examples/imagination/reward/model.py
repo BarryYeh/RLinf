@@ -23,11 +23,13 @@ class BaseRewardModel(ABC):
     """Scores episodes (``episodes/*.npz``) with success probabilities at env steps.
 
     ``name`` names the verdict file ``<name>_judge.jsonl``; the first ``skip``
-    scores of an episode are outside its success window.
+    scores of an episode are outside its success window; ``consecutive`` is the
+    default number of scores in a row above the threshold that make a success.
     """
 
     name: str
     skip: int = 0
+    consecutive: int = 3
 
     @classmethod
     def add_args(cls, parser: argparse.ArgumentParser) -> None:

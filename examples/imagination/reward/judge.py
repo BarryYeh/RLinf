@@ -14,7 +14,8 @@
 
 """Judge every episode of a rollout run with one reward model.
 
-An episode succeeds when ``--consecutive`` scores in a row are above ``--threshold``;
+An episode succeeds when ``--consecutive`` scores in a row (default: the model's
+``consecutive``) are above ``--threshold``;
 ``success_step`` is the step of the first of them and ``mean_score`` ranks the
 successes of a state. Writes ``<model>_judge.jsonl``, which ``export_imagined.py
 --labels`` reads, and ``<model>_judge_summary.json`` to ``--rollouts``.
@@ -45,11 +46,14 @@ def parse_model_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
         "dino: a training output directory; resnet: the world model's resnet_rm.pth.",
     )
     parser.add_argument("--threshold", type=float, default=0.5)
-    parser.add_argument("--consecutive", type=int, default=3)
+    parser.add_argument("--consecutive", type=int, default=None)
     parser.add_argument("--device", default="cuda")
     if model_type := chosen_model():
         get_model_class(model_type).add_args(parser)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.consecutive is None:
+        args.consecutive = get_model_class(args.model).consecutive
+    return args
 
 
 def success_window(probs: np.ndarray, threshold: float, consecutive: int) -> int:

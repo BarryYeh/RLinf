@@ -169,6 +169,7 @@ def frame_tokens(model: nn.Module, frames: torch.Tensor) -> torch.Tensor:
 
 class DinoRewardModel(BaseRewardModel):
     name = "dino"
+    consecutive = 1
 
     def __init__(self, weights: str, device: str = "cuda"):
         """``weights`` is a training output directory holding ``best.pt``."""
