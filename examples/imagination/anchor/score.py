@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Failure scores of real episodes, the methods ``select.py --method`` picks.
+"""FIPER's failure scores of real episodes, the methods ``fit.py --method`` picks.
 
 A score rates every chunk boundary of every episode of a ``collect_rollouts.py`` run
 from what the policy saw there: its frame history and the instruction. Higher means
-closer to failing. ``SCORES`` maps a method name to its class; a new method
-subclasses ``AnchorScore`` and is added there.
+closer to failing. As in FIPER, where every task is its own dataset, a score is fitted
+per task on that task's calibration successes (``fit``), saved in the detector
+directory, and then applied unchanged to any run (``score``). ``SCORES`` maps a method
+name to its class; a new method subclasses ``AnchorScore`` and is added there.
 """
 
 import argparse
@@ -70,6 +72,15 @@ class RealRun:
         """How many leading chunks a successful episode acts before its first success."""
         return min(-(-record["first_success_step"] // self.chunk), self.num_chunks)
 
+    def length(self, record: dict) -> int:
+        """The chunks FIPER scores: a success ends at its first success."""
+        return self.pre_success_chunks(record) if record["success"] else self.num_chunks
+
+    def task_episodes(self) -> dict[int, np.ndarray]:
+        """Each task's episode indices."""
+        tasks = np.array([r["task_id"] for r in self.records])
+        return {int(t): np.flatnonzero(tasks == t) for t in np.unique(tasks)}
+
     def boundaries(
         self, n_obs_steps: int, episodes_per_call: int
     ) -> Iterator[tuple[int, np.ndarray, list[str]]]:
@@ -96,16 +107,19 @@ class RealRun:
 
 
 class AnchorScore(ABC):
-    """A failure score. Subclasses set ``name`` and implement the methods below.
+    """A failure score fitted per task. Subclasses set ``name`` and implement the
+    methods below.
 
-    ``args`` is the ``select.py`` namespace: the shared ``ckpt``,
-    ``model_cfg``, ``batch_size`` and ``seed``, plus the score's own options.
+    ``args`` holds the shared ``ckpt``, ``model_cfg``, ``batch_size`` and ``seed``,
+    plus the score's own options; ``detector`` is the directory its fitted state is
+    saved in and loaded from.
     """
 
     name: ClassVar[str]
 
-    def __init__(self, args: argparse.Namespace):
+    def __init__(self, args: argparse.Namespace, detector: Path):
         self.args = args
+        self.detector = Path(detector)
 
     @staticmethod
     @abstractmethod
@@ -114,19 +128,30 @@ class AnchorScore(ABC):
 
     @abstractmethod
     def settings(self) -> dict:
-        """The score's options; with the checkpoint and seed, they key the cache."""
+        """The score's options, saved with the detector."""
 
     @abstractmethod
-    def score(self, run: RealRun) -> np.ndarray:
-        """``[episodes, num_chunks]`` scores in ``run.records`` order."""
+    def fit(
+        self, run: RealRun, calibration: dict[int, np.ndarray], cache_dir: Path
+    ) -> tuple[np.ndarray, dict]:
+        """Fit each task of ``calibration`` (task: calibration episode indices of
+        ``run``) and save it in ``detector``; return ``run``'s scores, as ``score``
+        does, and a summary of the fit per task."""
+
+    @abstractmethod
+    def score(self, run: RealRun, cache_dir: Path) -> np.ndarray:
+        """``[episodes, num_chunks]`` scores in ``run.records`` order; NaN for tasks
+        without a fitted model. ``cache_dir`` holds per-run intermediates."""
 
 
 def histogram_entropy(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
-    """FIPER's ACE estimator for ``points`` ``[..., samples, dims]``.
+    """FIPER's ACE estimator (``EntropyEval._entropy_endpoints``) for ``points``
+    ``[..., samples, dims]``.
 
     The samples fall into a grid of ``cell``-sized cells that starts 1% of their
     spread below their minimum; returns the Shannon entropy (bits) of the cell
-    counts, ``[...]``.
+    counts, ``[...]``. Departs from FIPER: ``entropy_eval.py:89-90`` shifts the z cell
+    index down twice; here every axis shifts once.
     """
     low, high = points.min(axis=-2, keepdims=True), points.max(axis=-2, keepdims=True)
     cells = np.floor((points - (low - 0.01 * (high - low))) / cell).astype(np.int64)
@@ -141,22 +166,19 @@ def histogram_entropy(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
 
 
 class ActionChunkEntropy(AnchorScore):
-    """FIPER's action-chunk entropy (ACE), ``third_party/fiper`` reference
-    ``evaluation/method_eval_classes/entropy_eval.py``.
+    """FIPER's action-chunk entropy (ACE), ``evaluation/method_eval_classes/
+    entropy_eval.py``.
 
     At each boundary the policy draws ``--ace-samples`` chunks over its whole
     horizon. The cumulative sum of their xyz deltas is the end-effector path from
-    the boundary; FIPER bins absolute positions, and the entropy does not depend on
-    the offset. At each horizon step the samples fall into cells of
-    ``--ace-cell-size`` times each dimension's range over the successful episodes'
-    pre-success boundaries (a zero range takes the largest), and the score is the
-    mean over steps of the entropy of the cell counts. The default cell is smaller
-    than FIPER's 0.03 because the range spans the whole horizon, so 0.03 cells hold
-    almost every boundary's samples in one cell.
+    the boundary, FIPER's position trajectory for velocity actions without states.
+    At each horizon step the samples fall into cells of ``--ace-cell-size`` (FIPER's
+    ``cellsize_factor``) times each axis's range over the task's calibration paths (a
+    zero range takes the largest), and the score is the mean over steps of the
+    entropy of the cell counts.
 
-    The sampled paths are kept in ``--ace-paths`` (default ``ace_paths.npz`` beside
-    ``--out``) and reused while the checkpoint, seed, samples, batch size and
-    episodes match, so another cell size rescores without sampling.
+    A run's sampled paths are kept in ``ace_paths.npz`` in its cache directory and
+    reused while the checkpoint, seed, samples, batch size and episodes match.
     """
 
     name = "ace"
@@ -169,38 +191,56 @@ class ActionChunkEntropy(AnchorScore):
         group.add_argument(
             "--ace-cell-size",
             type=float,
-            default=0.01,
-            help="Histogram cell size as a fraction of each dimension's range.",
-        )
-        group.add_argument(
-            "--ace-paths",
-            default=None,
-            help="Sampled-path cache (.npz); default: ace_paths.npz beside --out.",
+            default=0.03,
+            help="Histogram cell size as a fraction of each axis's range.",
         )
 
     def settings(self) -> dict:
         return {"samples": self.args.ace_samples, "cell_size": self.args.ace_cell_size}
 
-    def score(self, run: RealRun) -> np.ndarray:
-        paths = self._paths(run)  # [E, C, H, S, 3]
-        calibration = np.concatenate(
-            [
-                paths[i, : run.pre_success_chunks(r)].reshape(-1, 3)
-                for i, r in enumerate(run.records)
-                if r["success"]
-            ]
-        )
-        spread = calibration.max(axis=0) - calibration.min(axis=0)
-        cell = np.where(spread > 0, spread, spread.max()) * self.args.ace_cell_size
-        logger.info(f"ace: cell size {np.round(cell, 4).tolist()}")
-        return np.stack(
-            [histogram_entropy(episode, cell).mean(axis=-1) for episode in paths]
-        )
+    def fit(
+        self, run: RealRun, calibration: dict[int, np.ndarray], cache_dir: Path
+    ) -> tuple[np.ndarray, dict]:
+        paths = self._paths(run, cache_dir)  # [E, C, H, S, 3]
+        cells = {}
+        for task, episodes in calibration.items():
+            points = np.concatenate(
+                [
+                    paths[i, : run.pre_success_chunks(run.records[i])].reshape(-1, 3)
+                    for i in episodes
+                ]
+            )
+            spread = points.max(axis=0) - points.min(axis=0)
+            spread = np.where(spread > 0, spread, spread.max())
+            cells[task] = (spread * self.args.ace_cell_size).tolist()
+            logger.info(f"ace: task {task} cell size {np.round(cells[task], 4)}")
+        self.detector.mkdir(parents=True, exist_ok=True)
+        (self.detector / "ace.json").write_text(json.dumps(cells, indent=1))
+        return self._apply(run, paths, cells), {
+            str(t): {"cell": c} for t, c in cells.items()
+        }
 
-    def _paths(self, run: RealRun) -> np.ndarray:
-        """The sampled paths, from ``--ace-paths`` or sampled and saved there."""
+    def score(self, run: RealRun, cache_dir: Path) -> np.ndarray:
+        cells = json.loads((self.detector / "ace.json").read_text())
+        cells = {int(t): c for t, c in cells.items()}
+        return self._apply(run, self._paths(run, cache_dir), cells)
+
+    @staticmethod
+    def _apply(run: RealRun, paths: np.ndarray, cells: dict[int, list]) -> np.ndarray:
+        scores = np.full((len(run.records), run.num_chunks), np.nan)
+        for task, episodes in run.task_episodes().items():
+            if task in cells:
+                cell = np.array(cells[task])
+                scores[episodes] = histogram_entropy(paths[episodes], cell).mean(
+                    axis=-1
+                )
+        return scores
+
+    def _paths(self, run: RealRun, cache_dir: Path) -> np.ndarray:
+        """The sampled paths, from ``ace_paths.npz`` in ``cache_dir`` or sampled and
+        saved there."""
         args = self.args
-        cache = Path(args.ace_paths or Path(args.out).parent / "ace_paths.npz")
+        cache = Path(cache_dir) / "ace_paths.npz"
         meta = {
             "ckpt": os.path.abspath(args.ckpt),
             "seed": args.seed,
@@ -246,7 +286,8 @@ class ActionChunkEntropy(AnchorScore):
 
 
 class RandomNetworkDistillation(nn.Module):
-    """FIPER's RND-OE networks (``rnd/rnd_models.py:RND_OE``); the forward is the error.
+    """FIPER's RND-OE networks (``rnd/rnd_models.py:RND_OE``, ``rnd_loss: l2``); the
+    forward is the error.
 
     The predictor learns to match the frozen, randomly initialized target, so its
     error is small on inputs like its training data.
@@ -281,9 +322,10 @@ class RandomNetworkDistillation(nn.Module):
                 nn.init.orthogonal_(layer.weight, np.sqrt(2))
                 nn.init.zeros_(layer.bias)
         self.target.requires_grad_(False)
+        self.distance = nn.PairwiseDistance(p=2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return (self.predictor(x) - self.target(x)).norm(dim=-1)
+        return self.distance(self.predictor(x), self.target(x))
 
 
 class RndObservationEmbedding(AnchorScore):
@@ -291,177 +333,183 @@ class RndObservationEmbedding(AnchorScore):
     embedding, here its denoiser condition (``encode_obs``: frame-history CLS
     features and instruction features).
 
-    The predictor trains on every frame of the ``--rnd-task-suite`` demonstrations
-    in ``--rnd-demos`` (with the frame history the policy trains on). The successes
-    of ``--rnd-val-run``, a ``collect_rollouts.py`` run on other initial states, at
-    their boundaries before success, pick the best epoch and stop training after
-    ``--rnd-patience`` epochs without improvement. Optimizer and schedule follow
-    FIPER's ``configs/eval/rnd_parameters.yaml``.
+    Per task, the predictor trains on the boundaries of the task's calibration
+    successes before their first success, as FIPER's ``RNDTrainer`` trains on the
+    calibration rollouts: a random 10% of those boundaries validates, the best
+    validation epoch is kept, and training stops after ``--rnd-patience`` epochs
+    without improvement or once validation error exceeds 5 times training error
+    after epoch 20. Optimizer and schedule follow ``configs/eval/rnd_parameters.yaml``.
+    ``--rnd-weights`` reuses another detector's predictors instead of training.
     """
 
     name = "rnd_oe"
     LR, LR_MIN, WEIGHT_DECAY, BATCH_SIZE = 1e-4, 1e-6, 1e-5, 256
-
-    def __init__(self, args: argparse.Namespace):
-        super().__init__(args)
-        missing = [
-            f"--rnd-{k.replace('_', '-')}"
-            for k in ("demos", "val_run", "cache_dir")
-            if getattr(args, f"rnd_{k}") is None
-        ]
-        if missing:
-            raise ValueError(f"Expected {', '.join(missing)} with --method rnd_oe.")
+    TRAIN_RATIO, RATIO_STOP, RATIO_STOP_AFTER = 0.9, 5.0, 20
 
     @staticmethod
     def add_args(group: argparse._ArgumentGroup) -> None:
-        group.add_argument("--rnd-demos", help="LeRobot v2 demonstrations (training).")
-        group.add_argument(
-            "--rnd-val-run", help="collect_rollouts.py run whose successes validate."
-        )
-        group.add_argument("--rnd-cache-dir", help="Decoded demo frame cache.")
-        group.add_argument("--rnd-task-suite", default="libero_spatial")
         group.add_argument("--rnd-epochs", type=int, default=250)
         group.add_argument("--rnd-patience", type=int, default=7)
+        group.add_argument(
+            "--rnd-weights",
+            default=None,
+            help="Detector directory whose RND-OE predictors to reuse untrained.",
+        )
 
     def settings(self) -> dict:
         args = self.args
         return {
-            "demos": os.path.abspath(args.rnd_demos),
-            "val_run": os.path.abspath(args.rnd_val_run),
-            "task_suite": args.rnd_task_suite,
             "epochs": args.rnd_epochs,
             "patience": args.rnd_patience,
+            "weights": os.path.abspath(args.rnd_weights) if args.rnd_weights else None,
         }
 
-    @torch.no_grad()
-    def _encode(self, policy, batches) -> torch.Tensor:
-        return torch.cat(
-            [policy.encode_obs(images, tasks) for images, tasks in batches]
-        )
+    def weights_path(self, task: int, detector: Path | None = None) -> Path:
+        return Path(detector or self.detector) / "rnd_oe" / f"task_{task}.pt"
 
-    def _demo_embeddings(self, policy) -> torch.Tensor:
-        from rlinf.data.datasets.diffusion_policy.lerobot_dataset import (
-            LeRobotFrameDataset,
-            libero_suite_tasks,
-        )
+    def fit(
+        self, run: RealRun, calibration: dict[int, np.ndarray], cache_dir: Path
+    ) -> tuple[np.ndarray, dict]:
+        embeddings = self._run_embeddings(run)
+        self.weights_path(0).parent.mkdir(parents=True, exist_ok=True)
+        models, summary = {}, {}
+        for task, episodes in calibration.items():
+            if self.args.rnd_weights:
+                source = self.weights_path(task, self.args.rnd_weights)
+                state = torch.load(source, map_location="cpu")
+                summary[str(task)] = {"weights": str(source)}
+            else:
+                x = torch.cat(
+                    [
+                        embeddings[i, : run.pre_success_chunks(run.records[i])]
+                        for i in episodes
+                    ]
+                )
+                state, summary[str(task)] = self._fit(x, task)
+            torch.save(state, self.weights_path(task))
+            models[task] = self._model(state, embeddings.shape[-1])
+        return self._apply(run, embeddings, models), summary
 
-        cfg = policy.cfg
-        dataset = LeRobotFrameDataset(
-            root=self.args.rnd_demos,
-            n_obs_steps=cfg.n_obs_steps,
-            obs_stride=cfg.num_action_chunks,
-            horizon=cfg.horizon,
-            action_dim=cfg.action_dim,
-            cache_dir=self.args.rnd_cache_dir,
-            tasks=libero_suite_tasks(self.args.rnd_task_suite),
-        )
-        loader = torch.utils.data.DataLoader(
-            dataset, batch_size=self.args.batch_size, num_workers=8
-        )
-        logger.info(f"rnd_oe: embedding {len(dataset)} demonstration frames")
-        return self._encode(policy, ((b["images"], b["task"]) for b in loader))
-
-    def _run_embeddings(self, policy, run: RealRun) -> torch.Tensor:
-        """``[episodes, num_chunks, D]`` embeddings of every boundary of ``run``."""
-        per_call = max(1, self.args.batch_size // run.num_chunks)
-        batches = (
-            (torch.from_numpy(histories), tasks)
-            for _, histories, tasks in run.boundaries(policy.cfg.n_obs_steps, per_call)
-        )
-        return self._encode(policy, batches).view(len(run.records), run.num_chunks, -1)
-
-    def score(self, run: RealRun) -> np.ndarray:
-        args = self.args
-        policy = load_policy(args.model_cfg, args.ckpt, run.num_chunks)
-        train = self._demo_embeddings(policy).float()
-        val_run = RealRun(args.rnd_val_run, run.chunk)
-        val_all = self._run_embeddings(policy, val_run)
-        val = torch.cat(
-            [
-                val_all[i, : val_run.pre_success_chunks(r)]
-                for i, r in enumerate(val_run.records)
-                if r["success"]
-            ]
-        ).float()
-        embeddings = self._run_embeddings(policy, run).float()
-        del policy
-
-        model = self._fit(train, val)
-        with torch.no_grad():
-            errors = torch.cat([model(x) for x in embeddings.flatten(0, 1).split(4096)])
-            errors = errors.view(len(run.records), run.num_chunks).cpu().numpy()
-            gap = {
-                "demos": self._mean_error(model, train),
-                "validation successes": self._mean_error(model, val),
-            }
-        success = np.array([r["success"] for r in run.records])
-        before = [
-            errors[i, : run.pre_success_chunks(r)]
-            for i, r in enumerate(run.records)
-            if r["success"]
-        ]
-        gap["scored successes"] = float(np.concatenate(before).mean())
-        gap["scored failures"] = float(errors[~success].mean())
-        logger.info(
-            "rnd_oe: mean error (successes before success) "
-            + ", ".join(f"{k} {v:.4f}" for k, v in gap.items())
-        )
-        return errors
+    def score(self, run: RealRun, cache_dir: Path) -> np.ndarray:
+        embeddings = self._run_embeddings(run)
+        models = {}
+        for task in run.task_episodes():
+            path = self.weights_path(task)
+            if path.exists():
+                state = torch.load(path, map_location="cpu")
+                models[task] = self._model(state, embeddings.shape[-1])
+        return self._apply(run, embeddings, models)
 
     @staticmethod
-    def _mean_error(model: nn.Module, x: torch.Tensor) -> float:
-        return float(torch.cat([model(b) for b in x.split(4096)]).mean())
+    def _model(state: dict, input_dim: int) -> nn.Module:
+        model = RandomNetworkDistillation(input_dim)
+        model.load_state_dict(state)
+        return model.to("cuda").eval()
 
-    def _fit(self, train: torch.Tensor, val: torch.Tensor) -> nn.Module:
-        """Train the predictor on ``train``; return the best weights on ``val``."""
+    @torch.no_grad()
+    def _apply(
+        self, run: RealRun, embeddings: torch.Tensor, models: dict[int, nn.Module]
+    ) -> np.ndarray:
+        scores = np.full((len(run.records), run.num_chunks), np.nan)
+        for task, episodes in run.task_episodes().items():
+            if task in models:
+                x = embeddings[torch.from_numpy(episodes).to(embeddings.device)]
+                errors = torch.cat(
+                    [models[task](b) for b in x.flatten(0, 1).split(4096)]
+                )
+                scores[episodes] = errors.view(len(episodes), -1).cpu().numpy()
+        return scores
+
+    @torch.no_grad()
+    def _run_embeddings(self, run: RealRun) -> torch.Tensor:
+        """``[episodes, num_chunks, D]`` embeddings of every boundary of ``run``."""
+        args = self.args
+        policy = load_policy(args.model_cfg, args.ckpt, run.num_chunks)
+        per_call = max(1, args.batch_size // run.num_chunks)
+        embeddings = torch.cat(
+            [
+                policy.encode_obs(torch.from_numpy(histories), tasks)
+                for _, histories, tasks in run.boundaries(
+                    policy.cfg.n_obs_steps, per_call
+                )
+            ]
+        )
+        del policy
+        return embeddings.float().view(len(run.records), run.num_chunks, -1)
+
+    @staticmethod
+    def _batch_mean(model: nn.Module, x: torch.Tensor, batch: int) -> float:
+        """Mean over batches of the batch-mean error, as FIPER's validation loss."""
+        return float(np.mean([model(b).mean().item() for b in x.split(batch)]))
+
+    def _fit(self, x: torch.Tensor, task: int) -> tuple[dict, dict]:
+        """Train a predictor on boundaries ``x``; return its best state and a summary."""
         args = self.args
         torch.manual_seed(args.seed)
-        model = RandomNetworkDistillation(train.shape[1]).to(train.device)
+        np.random.seed(args.seed)
+        val_ids = np.random.choice(len(x), int(len(x) * (1 - self.TRAIN_RATIO)), False)
+        if not len(val_ids):
+            raise ValueError(
+                f"Expected enough task {task} boundaries for a validation split, got "
+                f"{len(x)}."
+            )
+        train_ids = np.setdiff1d(np.arange(len(x)), val_ids)
+        train, val = x[torch.from_numpy(train_ids)], x[torch.from_numpy(val_ids)]
+        train_batch = min(self.BATCH_SIZE, len(train))
+        val_batch = min(self.BATCH_SIZE, len(val))
+
+        model = RandomNetworkDistillation(x.shape[1]).to(x.device)
         optimizer = torch.optim.AdamW(
-            model.predictor.parameters(),
-            lr=self.LR,
-            eps=1e-8,
-            weight_decay=self.WEIGHT_DECAY,
+            model.parameters(), lr=self.LR, eps=1e-8, weight_decay=self.WEIGHT_DECAY
         )
         schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=args.rnd_epochs, eta_min=self.LR_MIN
         )
-        logger.info(
-            f"rnd_oe: training on {len(train)} demo frames, validating on "
-            f"{len(val)} success boundaries"
-        )
-        best, best_state, stale = float("inf"), None, 0
+        best, best_state, stale, stop = float("inf"), None, 0, "epochs"
         for epoch in range(args.rnd_epochs):
             model.train()
             losses = []
-            for ids in torch.randperm(len(train), device=train.device).split(
-                self.BATCH_SIZE
-            ):
+            for ids in torch.randperm(len(train), device=x.device).split(train_batch):
                 loss = model(train[ids]).mean()
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
                 losses.append(loss.item())
             schedule.step()
+            train_loss = float(np.mean(losses))
             model.eval()
             with torch.no_grad():
-                val_loss = self._mean_error(model, val)
+                val_loss = self._batch_mean(model, val, val_batch)
             if val_loss < best:
                 best, best_state, stale = val_loss, copy.deepcopy(model.state_dict()), 0
             else:
                 stale += 1
-            if epoch % 10 == 0 or stale >= args.rnd_patience:
+            if stale >= args.rnd_patience:
+                stop = "patience"
+            elif (
+                epoch > self.RATIO_STOP_AFTER
+                and val_loss / train_loss > self.RATIO_STOP
+            ):
+                stop = "validation/train ratio"
+            if epoch % 25 == 0 or stop != "epochs":
                 logger.info(
-                    f"rnd_oe: epoch {epoch} train {np.mean(losses):.4f} "
+                    f"rnd_oe: task {task} epoch {epoch} train {train_loss:.4f} "
                     f"validation {val_loss:.4f} (best {best:.4f})"
                 )
-            if stale >= args.rnd_patience:
-                logger.info(
-                    f"rnd_oe: stopped at epoch {epoch}, best validation {best:.4f}"
-                )
+            if stop != "epochs":
                 break
-        model.load_state_dict(best_state)
-        return model.eval()
+        logger.info(
+            f"rnd_oe: task {task} trained on {len(train)} boundaries, validated on "
+            f"{len(val)}; stopped by {stop} at epoch {epoch}, best validation {best:.4f}"
+        )
+        summary = {
+            "boundaries": len(x),
+            "epochs": epoch + 1,
+            "stop": stop,
+            "best_validation": best,
+            "last_train": train_loss,
+        }
+        return best_state, summary
 
 
 SCORES: dict[str, type[AnchorScore]] = {

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare the failure anchors of several ``select.py`` outputs.
+"""Compare the anchors of several ``select.py`` outputs.
 
 For each ``anchors.json`` (labeled by its methods, or by ``--labels``), prints as
 Markdown:
@@ -25,11 +25,12 @@ Markdown:
   anchor steps of failures, overall and per task.
 
 ``--report`` also writes each file's rate table to a Markdown file, all tasks and then
-one row per task. An alarm is a predicted failure: TPR is the share of failures
-alarmed (FNR = 1 - TPR), FPR the share of successes alarmed before their first
-success (TNR = 1 - FPR). The median anchor is over the failures' anchor steps, and
-states from anchor / reset counts the states whose ``sources`` are failure anchors
-or, with no failed episode, the reset frame.
+one row per task. An alarm is a predicted failure: TPR is the share of failures alarmed
+(FNR = 1 - TPR), FPR the share of successes alarmed before their first success (TNR = 1
+- FPR). Episodes of tasks the detector left uncalibrated, and the detector's own
+calibration episodes, are left out of the rates and the separation. The median anchor is
+over the anchored episodes, and states anchored / abandoned counts the states with start
+points in ``sources`` and those without, which get no imagined rollouts.
 """
 
 import argparse
@@ -48,7 +49,7 @@ RATE_HEADER = (
     "FPR",
     "FNR",
     "Median anchor",
-    "States from anchor / reset",
+    "States anchored / abandoned",
 )
 
 
@@ -68,13 +69,14 @@ def percent(count: int, total: int) -> str:
 def rate_row(name: str, rows: list[dict], sources: dict[str, list]) -> list[str]:
     """One rate-table row over ``rows`` (``anchors.json`` episodes) and the states'
     ``sources``."""
+    states = {str(r["state_id"]) for r in rows}
+    anchored = states & set(sources)
+    rows = [r for r in rows if r["ratio"] is not None and not r["calibration"]]
     failed = [r for r in rows if not r["success"]]
     succeeded = [r for r in rows if r["success"]]
     alarmed = sum(r["anchor_reason"] == "alarm" for r in failed)
     early = sum(0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded)
-    anchors = [r["anchor_step"] for r in failed]
-    states = {str(r["state_id"]) for r in rows} & set(sources)
-    from_anchor = states & {str(r["state_id"]) for r in failed}
+    anchors = [r["anchor_step"] for r in rows if r["anchor_step"] is not None]
     return [
         name,
         str(len(failed)),
@@ -84,7 +86,7 @@ def rate_row(name: str, rows: list[dict], sources: dict[str, list]) -> list[str]
         percent(early, len(succeeded)),
         percent(len(failed) - alarmed, len(failed)),
         f"{np.median(anchors):.0f}" if anchors else "-",
-        f"{len(from_anchor)} / {len(states - from_anchor)}",
+        f"{len(anchored)} / {len(states - anchored)}",
     ]
 
 
@@ -108,7 +110,11 @@ class Anchors:
         self.data = data
         combine = f" {data['settings']['combine']} "
         self.label = label or combine.join(data["methods"])
-        rows = data["episodes"]
+        rows = [
+            r
+            for r in data["episodes"]
+            if r["ratio"] is not None and not r["calibration"]
+        ]
         self.rows = rows
         self.chunk = data["chunk"]
         self.ratio = np.array([r["ratio"] for r in rows])
@@ -129,7 +135,7 @@ class Anchors:
         succeeded = [r for r in rows if r["success"]]
         alarmed = sum(r["anchor_reason"] == "alarm" for r in failed)
         early = sum(0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded)
-        anchors = [r["anchor_step"] for r in failed]
+        anchors = [r["anchor_step"] for r in rows if r["anchor_step"] is not None]
         where = (
             f"{np.median(anchors):.0f} ({np.percentile(anchors, 25):.0f}-"
             f"{np.percentile(anchors, 75):.0f})"
@@ -185,9 +191,10 @@ def main() -> None:
             "- TPR: failures alarmed / failures; FNR = 1 - TPR.",
             "- FPR: successes alarmed before their first success / successes; "
             "TNR = 1 - FPR.",
-            "- Median anchor: over the failures' anchor steps.",
-            "- States from anchor / reset: states whose imagination starts from "
-            "failure anchors / from the reset frame (no failed episode), from `sources`.",
+            "- Rates leave out uncalibrated tasks and the calibration episodes.",
+            "- Median anchor: over the anchored episodes, failures and alarmed successes.",
+            "- States anchored / abandoned: states with anchors in `sources` / "
+            "states without, which get no imagined rollouts.",
             "",
         ]
         args.report.write_text("\n".join(lines))

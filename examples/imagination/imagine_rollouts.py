@@ -15,32 +15,35 @@
 """Roll out episodes in the OpenSora world model from frames of real LIBERO rollouts.
 
 ``--real`` is a finished ``collect_rollouts.py`` run. Without ``--anchors`` every
-episode starts from its real episode's reset frame; with an ``anchor/select.py``
-output it starts from that file's start points, mid-way at a failure anchor or, for a
-state without one, at the reset frame. An episode runs in whole chunks to
-``--max-episode-steps`` of the real episode, or for at most ``--max-chunks`` chunks.
-Its start frame is the world model's initial frame, written to ``<out>/init_frames/``
-in its trajectory format after the real frames before it: those fill the world
-model's condition window and the policy's frame history as they were when the real
-episode reached that step. A start fewer frames after the reset than a window holds
-repeats the reset frame for the missing ones.
+episode starts from its real episode's reset frame; with an ``anchor/select.py`` output
+it starts from that file's start points, mid-way at an alarmed real episode's anchor,
+and a state without one is abandoned: it gets no imagined episodes. An episode runs in
+whole chunks to ``--max-episode-steps`` of the real episode, or for at most
+``--max-chunks`` chunks. Its start frame is the world model's initial frame, written to
+``<out>/init_frames/`` in its trajectory format after the real frames before it: those
+fill the world model's condition window and the policy's frame history as they were when
+the real episode reached that step. A start fewer frames after the reset than a window
+holds repeats the reset frame for the missing ones. The window holds
+``--condition-frames`` frames, the env config's 4 by default; a WM trained with another
+context needs its own.
 
 ``--mode policy`` runs the policy closed loop in the world model, ``--samples`` times
 per state, from the state's episode of the real run's first seed. With ``--anchors``
 each state instead has a list of start points, each a real episode's seed and its own
-anchor step, and sample ``k`` starts from point ``k`` modulo their number. Each sample
+anchor step, and sample ``k`` starts from point ``k`` modulo their number. Samples are
+numbered from ``--first-sample``, so a later run can add samples to a state. Each sample
 is written to ``<out>/episodes/state_<id>_sample_<k>.npz``. ``--mode replay`` feeds
 each real episode's actions to the world model open loop, starting from that
 episode's own frame; it measures the dynamics without the policy reacting to
 generated frames. Without ``--anchors`` it replays every real episode from the reset
-frame; with them it replays each failed episode from its own anchor. A replay keeps
+frame; with them it replays each anchored episode from its own anchor. A replay keeps
 its real episode's name, ``state_<id>_seed_<s>.npz``.
 
 Each episode holds the generated frames (the initial frame plus one per step), the
 actions, the world model's reward-model success probability (``rm_reward``) and call
 (``step_success``: ``rm_reward >= --success-threshold``), ``anchor_step``,
-``source_seed`` (the seed of the real episode it starts from), and the LIBERO task,
-trial and init-state ids.
+``source_seed`` (the seed of the real episode it starts from), ``source_success``
+(whether that real episode succeeded), and the LIBERO task, trial and init-state ids.
 ``summary.json`` holds the success rates. Run it in the OpenSora environment.
 """
 
@@ -117,10 +120,17 @@ def parse_args() -> argparse.Namespace:
         help="Imagined rollouts per state in policy mode; unused in replay mode.",
     )
     parser.add_argument(
+        "--first-sample",
+        type=int,
+        default=0,
+        help="Index of the first sample per state in policy mode; give a run that adds "
+        "samples to an earlier one the next free index and another --seed.",
+    )
+    parser.add_argument(
         "--anchors",
         default=None,
         help="anchor/select.py output: per-state start points (policy mode) or the "
-        "failed episodes' anchors (replay mode); default: every episode starts from "
+        "anchored episodes' anchors (replay mode); default: every episode starts from "
         "its reset frame.",
     )
     parser.add_argument(
@@ -135,6 +145,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--success-threshold", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--condition-frames",
+        type=int,
+        default=None,
+        help="World-model context frames (condition_frame_length); default: the env "
+        "config's (4, as the stock WM was trained). A WM fine-tuned with an 8-frame "
+        "context needs 8. Also sets the model's pad_action_num, one per context frame.",
+    )
+    parser.add_argument(
         "--no-fused-kernels",
         action="store_true",
         help="Run the world model with PyTorch attention and LayerNorm instead of "
@@ -144,19 +162,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_anchors(path: str, states: list[int]) -> dict[int, list[tuple[int, int]]]:
-    """Each state's ``(real seed, anchor step)`` start points from ``path``."""
+    """The ``(real seed, anchor step)`` start points of each of ``states`` that has
+    any in ``path``; ``anchor/select.py`` abandons the others."""
     sources = json.loads(Path(path).read_text())["sources"]
-    missing = [s for s in states if str(s) not in sources]
-    if missing:
-        raise ValueError(
-            f"Expected start points for every state in {path}, found none for "
-            f"states {missing}."
-        )
-    return {s: [(e["seed"], e["anchor_step"]) for e in sources[str(s)]] for s in states}
+    return {
+        s: [(e["seed"], e["anchor_step"]) for e in sources[str(s)]]
+        for s in states
+        if str(s) in sources
+    }
 
 
 def load_episode_anchors(path: str, states: set[int]) -> dict[tuple[int, int], int]:
-    """Each anchored (failed) episode of ``states`` in ``path``, as
+    """Each anchored episode of ``states`` in ``path``, as
     ``(state_id, seed)``, and its anchor step."""
     rows = json.loads(Path(path).read_text())["episodes"]
     return {
@@ -233,6 +250,10 @@ def env_config(args: argparse.Namespace, init_dir: Path, num_steps: int):
     cfg.seed = args.seed
     cfg.video_cfg.save_video = False
     cfg.condition_on_init_history = True
+    if args.condition_frames is not None:
+        cfg.world_model_cfg.condition_frame_length = args.condition_frames
+        # The model gives each context frame the none-action embedding.
+        cfg.world_model_cfg.model.pad_action_num = args.condition_frames
     if args.no_fused_kernels:
         cfg.world_model_cfg.model.enable_flash_attn = False
         cfg.world_model_cfg.model.enable_layernorm_kernel = False
@@ -272,6 +293,7 @@ def main() -> None:
         and (state_ids is None or r["state_id"] in state_ids)
     ]
     meta = {r["state_id"]: (r["task_id"], r["trial_id"], r["task"]) for r in records}
+    real_success = {(r["state_id"], r["seed"]): r["success"] for r in records}
 
     def horizon(anchor: int) -> int:
         """Steps imagined from a start at real step ``anchor``: whole chunks."""
@@ -289,9 +311,15 @@ def main() -> None:
     key = "sample" if args.mode == "policy" else "seed"
     name_of = imagined_name if args.mode == "policy" else real_name
     if args.mode == "policy":
-        jobs = [(s, k) for k in range(args.samples) for s in states]
+        samples = range(args.first_sample, args.first_sample + args.samples)
+        jobs = [(s, k) for k in samples for s in states]
         if args.anchors:
             points = load_anchors(args.anchors, states)
+            logger.info(
+                f"{len(points)} of {len(states)} states have anchors; the "
+                f"other {len(states) - len(points)} are abandoned"
+            )
+            jobs = [(s, k) for s, k in jobs if s in points]
             start = {(s, k): points[s][k % len(points[s])] for s, k in jobs}
         else:
             first_seed = run_seeds(real)[0]
@@ -303,6 +331,11 @@ def main() -> None:
     else:
         jobs = sorted((r["state_id"], r["seed"]) for r in records)
         start = {job: (job[1], 0) for job in jobs}
+    if not jobs:
+        logger.info(
+            f"No state here has an anchor in {args.anchors}; nothing to imagine"
+        )
+        return
     for job, (_, anchor) in start.items():
         if not 0 <= anchor <= args.max_episode_steps - CHUNK:
             raise ValueError(
@@ -317,7 +350,7 @@ def main() -> None:
     num_episodes = len(jobs)
     steps = sorted({a for _, a in start.values()})
     logger.info(
-        f"{args.mode}: {num_episodes} episodes from {len(states)} states "
+        f"{args.mode}: {num_episodes} episodes from {len({s for s, _ in jobs})} states "
         f"from {len(anchors)} real episodes at steps "
         f"{steps[0]}-{steps[-1]}, {args.num_envs} envs per batch"
     )
@@ -328,6 +361,10 @@ def main() -> None:
         if path.exists():
             with np.load(path) as episode:
                 record = {k: episode[k].item() for k in (*RECORD_KEYS, key)}
+            # Read from the real run, so episodes saved without it get it too.
+            record["source_success"] = real_success[
+                (record["state_id"], record["source_seed"])
+            ]
             found = (record["source_seed"], record["anchor_step"])
             if found != start[job]:
                 raise ValueError(
@@ -417,6 +454,7 @@ def main() -> None:
                 "task": task,
                 "anchor_step": anchor,
                 "source_seed": source_seed,
+                "source_success": real_success[(state_id, source_seed)],
                 "success": bool(len(hits)),
                 "first_success_step": int(hits[0]) + 1 if len(hits) else -1,
                 "success_at_end": bool(step_success[-1]),
@@ -445,9 +483,11 @@ def main() -> None:
         ckpt=os.path.abspath(args.ckpt) if args.ckpt else None,
         model_cfg=os.path.abspath(args.model_cfg),
         samples=args.samples if args.mode == "policy" else None,
+        first_sample=args.first_sample if args.mode == "policy" else None,
         anchors=os.path.abspath(args.anchors) if args.anchors else None,
         max_chunks=args.max_chunks,
         success_threshold=args.success_threshold,
+        condition_frames=cfg.world_model_cfg.condition_frame_length,
     )
     logger.info(
         f"Imagined success rate {summary['success_rate']:.3f} over {len(results)} "

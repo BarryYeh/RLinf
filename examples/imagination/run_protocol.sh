@@ -17,8 +17,11 @@
 #
 #   real           the base policy on the imagination states, one pass per REAL_SEEDS seed
 #   anchors        with ANCHOR_METHOD set, start points shortly before each real failure
+#                  the FIPER detector alarms on (fitted on ANCHOR_CALIBRATION into
+#                  ANCHOR_DETECTOR unless that already holds one); states without
+#                  one are abandoned
 #   anchor_report  with ANCHOR_METHOD set, anchor_report.md: alarm rates (TPR, TNR,
-#                  FPR, FNR), median anchor, states from anchor / reset, per task
+#                  FPR, FNR), median anchor, states anchored / abandoned, per task
 #   imagine        N closed-loop rollouts per state in the world model, PARTS in
 #                  parallel, part p on GPU p % NGPU
 #   judge          Robometer and DINO success head (JUDGE_HEAD) calls on the imagined
@@ -54,8 +57,11 @@ VAL_REAL=${VAL_REAL:-$DS/datasets/dream/real/real_val_ep1_seeds0-1-2-42}
 REAL_SEEDS=${REAL_SEEDS:-0,1,2,42}  # real rollout seeds, one rollout per imagination state each
 N=${N:-8}
 KEEP=${KEEP:-4}
-ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/select.py --method), e.g. "ace rnd_oe"; empty = start every imagined episode from its reset frame
-ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--ace-samples 32"
+ANCHOR_METHOD=${ANCHOR_METHOD:-}  # failure-anchor scores (anchor/fit.py --method), e.g. "ace rnd_oe"; empty = start every imagined episode from its reset frame
+ANCHOR_CALIBRATION=${ANCHOR_CALIBRATION:-}  # collect_rollouts.py run the detector is fitted on, e.g. fiper_train
+ANCHOR_DETECTOR=${ANCHOR_DETECTOR:-$RUN/detector}  # fit.py output; fitted here if it has no detector.json
+ANCHOR_FIT_ARGS=${ANCHOR_FIT_ARGS:-}  # more anchor/fit.py options, e.g. "--ace-samples 32"
+ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--window 4"
 # A reward/train.py dino run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
 # = Robometer, as in run dirs from before the head.
 JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
@@ -79,7 +85,8 @@ CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
 SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL REAL_SEEDS N KEEP
   SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
-[ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_ARGS)
+[ -z "$ANCHOR_METHOD" ] || SETTINGS+=(ANCHOR_METHOD ANCHOR_CALIBRATION ANCHOR_DETECTOR
+  ANCHOR_FIT_ARGS ANCHOR_ARGS)
 [ -z "$JUDGE_HEAD" ] || SETTINGS+=(JUDGE_HEAD)
 
 IMAGINATION=$REPO/examples/imagination
@@ -149,13 +156,22 @@ real() {
 }
 
 select_anchors() {
-  local methods extra
+  local methods fit_extra extra
   read -ra methods <<< "$ANCHOR_METHOD"
+  read -ra fit_extra <<< "$ANCHOR_FIT_ARGS"
   read -ra extra <<< "$ANCHOR_ARGS"
-  $PY -m examples.imagination.anchor.select --method "${methods[@]}" --real "$RUN/real" \
-    --ckpt "$BASE_CKPT" --model-cfg "$MODEL_CFG" --out "$RUN/anchors.json" \
-    --rnd-demos "$DEMOS" --rnd-val-run "$VAL_REAL" --rnd-cache-dir "$CACHE_DIR" \
-    --seed "$SEED" "${extra[@]}" > "$RUN/anchors.log" 2>&1
+  if [ ! -f "$ANCHOR_DETECTOR/detector.json" ]; then
+    if [ -z "$ANCHOR_CALIBRATION" ]; then
+      echo "Expected ANCHOR_CALIBRATION, the run to fit the detector on; got none." >&2
+      return 1
+    fi
+    $PY -m examples.imagination.anchor.fit --method "${methods[@]}" \
+      --calibration "$ANCHOR_CALIBRATION" --ckpt "$BASE_CKPT" --model-cfg "$MODEL_CFG" \
+      --out "$ANCHOR_DETECTOR" --seed "$SEED" "${fit_extra[@]}" \
+      > "$RUN/anchor_fit.log" 2>&1 || return 1
+  fi
+  $PY -m examples.imagination.anchor.select --detector "$ANCHOR_DETECTOR" \
+    --real "$RUN/real" --out "$RUN/anchors.json" "${extra[@]}" > "$RUN/anchors.log" 2>&1
 }
 
 anchor_report() {
