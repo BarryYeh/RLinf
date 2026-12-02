@@ -3742,6 +3742,28 @@ def test_diffusion_policy_dataset_subsamples_nested_episodes_per_task(tmp_path):
         kept(5)
 
 
+def test_diffusion_policy_dataset_keep_tasks_matches_the_full_subsample(tmp_path):
+    _write_lerobot_v2_dataset(
+        tmp_path / "data",
+        [(task, 3) for task in ("task a", "task b") for _ in range(4)],
+    )
+
+    def kept(keep_tasks=None):
+        return _diffusion_policy_dataset(
+            tmp_path / "data",
+            tmp_path / "cache",
+            episodes_per_task=1,
+            keep_tasks=keep_tasks,
+        ).episode_indices
+
+    full = kept()
+    only_b = kept({"task b"})
+    # Subsampling task b alone would keep a different episode at seed 0.
+    assert only_b == [i for i in full if i >= 4]
+    with pytest.raises(ValueError, match="found none"):
+        kept({"task c"})
+
+
 def _write_advantages(root: Path, tag: str, positive: dict[int, list[int]]) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq

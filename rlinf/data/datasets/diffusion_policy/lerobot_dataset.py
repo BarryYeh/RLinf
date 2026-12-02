@@ -36,8 +36,10 @@ def _normalize_task(task: str) -> str:
     return " ".join(task.lower().split())
 
 
-def libero_suite_tasks(task_suite_name: str) -> set[str]:
-    """Normalized language instructions of one LIBERO task suite."""
+def libero_suite_tasks(
+    task_suite_name: str, task_ids: Optional[Sequence[int]] = None
+) -> set[str]:
+    """Normalized language instructions of a LIBERO task suite, or of its ``task_ids``."""
     from libero.libero import benchmark
 
     suites = benchmark.get_benchmark_dict()
@@ -46,7 +48,13 @@ def libero_suite_tasks(task_suite_name: str) -> set[str]:
             f"Expected a LIBERO task suite in {sorted(suites)}, got {task_suite_name!r}."
         )
     suite = suites[task_suite_name]()
-    return {_normalize_task(suite.get_task(i).language) for i in range(suite.n_tasks)}
+    ids = range(suite.n_tasks) if task_ids is None else task_ids
+    for i in ids:
+        if not 0 <= i < suite.n_tasks:
+            raise ValueError(
+                f"Expected task ids in [0, {suite.n_tasks}) for {task_suite_name!r}, got {i}."
+            )
+    return {_normalize_task(suite.get_task(i).language) for i in ids}
 
 
 def _subsample_per_task(
@@ -100,7 +108,8 @@ class LeRobotFrameDataset(Dataset):
     episode's instruction (``task``); indices outside the episode repeat its first
     frame or last action. ``episodes_per_task`` keeps that many episodes of each
     task, chosen by ``subsample_seed``; a smaller count keeps a subset of a larger
-    one. ``advantage_tag`` reads ``meta/advantages_<tag>.parquet`` (columns
+    one. ``keep_tasks`` then drops the other tasks' episodes, so the episodes kept for
+    those tasks match a run over every task. ``advantage_tag`` reads ``meta/advantages_<tag>.parquet`` (columns
     ``episode_index``, ``frame_index``, ``advantage``) and samples only the frames
     labeled ``True``; the other frames still serve as history. Images
     must be stored in the parquet files (feature dtype ``image``). The selected
@@ -121,6 +130,7 @@ class LeRobotFrameDataset(Dataset):
         tasks: Optional[set[str]] = None,
         episodes_per_task: Optional[int] = None,
         subsample_seed: int = 0,
+        keep_tasks: Optional[set[str]] = None,
         advantage_tag: Optional[str] = None,
     ):
         self.root = Path(root).expanduser().resolve()
@@ -166,6 +176,15 @@ class LeRobotFrameDataset(Dataset):
             )
         if episodes_per_task is not None:
             episodes = _subsample_per_task(episodes, episodes_per_task, subsample_seed)
+        if keep_tasks is not None:
+            episodes = [
+                ep for ep in episodes if _normalize_task(ep["tasks"][0]) in keep_tasks
+            ]
+            if not episodes:
+                raise ValueError(
+                    f"Expected episodes in {self.root} of tasks {sorted(keep_tasks)}, "
+                    "found none."
+                )
         self.episode_indices = [int(ep["episode_index"]) for ep in episodes]
         self.episode_tasks = [ep["tasks"][0] for ep in episodes]
         self.parquet_paths = [self._parquet_path(info, ep) for ep in episodes]
@@ -317,11 +336,21 @@ def build_diffusion_policy_datasets(
     """One dataset per path, sampled with the model's history and horizon.
 
     ``data_cfg.episodes_per_task`` and ``data_cfg.advantage_tag`` are each one value
-    (or null) for every path, or a list with one entry per path.
+    (or null) for every path, or a list with one entry per path. ``data_cfg.task_ids``
+    (suite task ids, or null) keeps only those tasks in every path, after subsampling.
     """
     paths = [data_paths] if isinstance(data_paths, str) else list(data_paths)
     task_suite_name = data_cfg.get("task_suite_name", None)
     tasks = libero_suite_tasks(task_suite_name) if task_suite_name else None
+    task_ids = data_cfg.get("task_ids", None)
+    keep_tasks = None
+    if task_ids is not None:
+        if not task_suite_name:
+            raise ValueError(
+                f"Expected data.task_suite_name with data.task_ids {list(task_ids)}, "
+                "got none."
+            )
+        keep_tasks = libero_suite_tasks(task_suite_name, list(task_ids))
 
     def per_path(key: str) -> list[Any]:
         value = data_cfg.get(key, None)
@@ -346,6 +375,7 @@ def build_diffusion_policy_datasets(
             tasks=tasks,
             episodes_per_task=count,
             subsample_seed=data_cfg.get("subsample_seed", 0),
+            keep_tasks=keep_tasks,
             advantage_tag=tag,
         )
         for path, count, tag in zip(
