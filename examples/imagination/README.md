@@ -1,7 +1,8 @@
 # Imagination SFT on LIBERO-Spatial
 
 This folder holds the loop that improves a Multitask DiT policy with rollouts imagined by the OpenSora world model (WM).
-Each iteration collects real rollouts, imagines more from the same initial states, keeps the imagined rollouts a reward model judges successes (`reward/`), and fine-tunes the policy on them.
+Each iteration collects real rollouts, imagines more from the same initial states, keeps the imagined rollouts that succeed, and fine-tunes the policy on them.
+The default setup focuses on one low-success task, LIBERO-Spatial task 4: it imagines only from failure-anchored states of that task, labels the imagined rollouts by replaying them in the simulator, and fine-tunes and evaluates on that task alone (see [Protocol](#protocol)).[^multitask]
 
 - [Overview](#overview): the loop and the data splits
 - [Components](#components): models, configs, and scripts
@@ -32,7 +33,9 @@ flowchart LR
 | 3. Imagination | From each imagination state's real reset frame, roll the policy N times in the WM (closed loop). Limit the horizon to where the WM stays reliable. | `imagine_rollouts.py` |
 | 4. Score and filter | Success calls of the DINO head (Robometer with `JUDGE_HEAD=`): 3 scores in a row with prob > 0.5; then within-group top-k. Empty groups contribute nothing. | `reward/judge.py`, `export_imagined.py` |
 | 5. Policy SFT | Filtered BC / reward-weighted SFT on kept rollouts, mixed with demos. Repeat from step 1 with the new policy. | `rlinf/workers/sft/fsdp_vla_sft_worker.py`, `examples/sft/config/libero_spatial_sft_multitask_dit.yaml` |
-| Monitor / report | Open-loop disagreement on validation; SR on the 500 test states. | `wm_fidelity.py`, `evaluations/run_eval.sh`, `report.py`; full pass: `run_protocol.sh` |
+| Monitor / report | Open-loop disagreement on validation; SR on the focused task's 50 test states. | `wm_fidelity.py`, `evaluations/run_eval.sh`, `report.py`; full pass: `run_focus.sh` |
+
+In the default setup, step 4 labels each imagined rollout by replaying it in LIBERO (`reward/replay_labels.py`) instead of with a judge, and step 5 trains on the focused task only.
 
 ### Data splits
 
@@ -42,7 +45,7 @@ Three disjoint init-state sets per task, written by `sample_init_states.py` (see
 |---|---|---|---|---|---|---|
 | Imagination | Train | 30 | 300 | New samples, `pool[10:40]` | Real rollouts, WM fine-tuning, closed-loop imagination, curated SFT data | Reported test SR |
 | Validation | Eval / monitor | 10 | 100 | New samples, `pool[0:10]` | Judge calibration, open-loop WM fidelity, checkpoint or threshold choices | Imagination, reported test SR |
-| Test | Test | 50 | 500 | LIBERO benchmark | Reported SR (test seeds 0, 1, 42 → 150 episodes / task per model) | Real rollouts, imagination, any tuning |
+| Test | Test | 50 | 500 | LIBERO benchmark | Reported SR on the focused task (test seeds 0, 1, 42 → 150 episodes per model) | Real rollouts, imagination, any tuning |
 
 ## Components
 
@@ -51,7 +54,7 @@ Three disjoint init-state sets per task, written by `sample_init_states.py` (see
 | Part | Code | Config |
 |---|---|---|
 | Policy: Multitask DiT (LeRobot `MultiTaskDiTPolicy`: CLIP frames + frozen CLIP instruction, DDPM; main camera, 2-frame history, 8-action chunks, no proprio state) | `rlinf/models/embodiment/multitask_dit/` | `examples/embodiment/config/model/multitask_dit.yaml` |
-| Policy SFT (`data.episodes_per_task` subsamples demos; `data.advantage_tag` samples labeled chunks) | `rlinf/workers/sft/fsdp_vla_sft_worker.py` | `examples/sft/config/libero_spatial_sft_multitask_dit.yaml` |
+| Policy SFT (`data.episodes_per_task` subsamples demos; `data.task_ids` keeps some tasks, after subsampling; `data.advantage_tag` samples labeled chunks) | `rlinf/workers/sft/fsdp_vla_sft_worker.py` | `examples/sft/config/libero_spatial_sft_multitask_dit.yaml` |
 | Policy eval in LIBERO | `evaluations/run_eval.sh`, `collect_rollouts.py --model-cfg` | `evaluations/libero/libero_spatial_multitask_dit_eval.yaml` |
 | World model: action-conditioned OpenSora, 8 frames per 8-action chunk | `rlinf/envs/sim/world_model/` | `examples/embodiment/config/env/opensora_libero_spatial.yaml` |
 | WM environment | `requirements/install_opensora_conda.sh` | — |
@@ -62,7 +65,9 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 
 | Script | Does | Environment |
 |---|---|---|
-| `run_protocol.sh` | Runs the whole protocol (see [Protocol](#protocol)) | — |
+| `run_focus.sh` | Runs the default focused-task setup end to end (see [Protocol](#protocol)) | — |
+| `focus_select.py` | The focused task's training pool: sim-labeled failure-anchored successes, at most `--cap` per state | `.venv` |
+| `run_protocol.sh` | Runs the multi-task protocol (see [Multi-task protocol](#multi-task-protocol))[^multitask] | — |
 | `sample_init_states.py` | Samples and splits new initial states (see [Initial states](#initial-states)) | `.venv` |
 | `collect_rollouts.py` | Rolls a policy out in LIBERO and saves every episode; `--replay-actions` replays stored actions instead, after the real source's actions up to the anchor with `--prefix-real` | `.venv` |
 | `anchor/fit.py` | Fits the FIPER failure detector on a calibration run (see [Failure anchors](#failure-anchors)) | `.venv` |
@@ -79,7 +84,7 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 | `export_imagined.py` | Writes judged successes (or every rollout, `--all`) as a LeRobot dataset | `.venv` |
 | `replay_kept.py` | Sim success and failure per task of the kept episodes' LIBERO replay (`collect_rollouts.py --prefix-real --replay-kept`) | `.venv` |
 | `wm_fidelity.py` | Compares WM rollouts with real ones: closed-loop SR correlation, open-loop disagreement | `.venv` |
-| `report.py` | Builds the results table and bootstrap intervals from evaluations | `.venv` |
+| `report.py` | Builds the results table and bootstrap intervals from evaluations; `--tasks` keeps some tasks | `.venv` |
 | `common.py` | Rollout file helpers shared by the scripts above | — |
 
 ## Running an experiment
@@ -103,6 +108,43 @@ The stock WM's bundled init frames are not keyed to these states; `imagine_rollo
 
 ### Protocol
 
+`run_focus.sh` runs the default setup end to end: one task (`TASK`, default 4), failure anchors only, sim labels, and a task-only fine-tune.
+It starts from the base policy (ep1 @ 30k) and the 8-frame WM fine-tuned on ep1 rollouts (`RLinf-OpenSora-LIBERO-Spatial-ep1-ctx8`), and compares two arms on the task's test states: **Base** and **Failure-anchored**.
+Like `run_protocol.sh`, it records its settings in `protocol.json`, refuses changed settings, and skips finished stages.
+
+```bash
+bash examples/imagination/run_focus.sh ~/datastorage/runs/imagination/focus_task4
+TASK=4 BASE_EVAL=<finished base eval> bash examples/imagination/run_focus.sh <run_dir>
+```
+
+```mermaid
+flowchart TD
+  AN[("failure-only anchors<br/>FIPER, on the real ep1 run")] --> IM["imagine: SAMPLES=96 WM rollouts<br/>per anchored state of TASK"]
+  IM --> RP["replay: each rollout in LIBERO<br/>after its real prefix"]
+  RP --> LB["labels: sim success per rollout"]
+  LB --> SE["select: sim successes,<br/>at most CAP=16 per state"]
+  PO[("POOL: earlier imagined runs")] --> SE
+  SE --> SF["sft: TASK's demo + imagined 50/50<br/>data.task_ids=[TASK]"]
+  BA[("base policy<br/>ep1 @30k")] --> EB["eval base<br/>TASK x test seeds"]
+  SF --> EI["eval Failure-anchored<br/>TASK x test seeds"]
+  EB --> RE["report: Base vs Failure-anchored"]
+  EI --> RE
+```
+
+| Stage | Does | Settings | Time (task 4) |
+|---|---|---|---|
+| `imagine` | Base policy closed loop in the WM from each failure-anchored state's anchors (`ANCHORS`, made with `anchor/select.py --no-anchor-successes`); sample \(k\) starts from anchor \(k\) modulo their number | `SAMPLES` 96 from `FIRST_SAMPLE` 0 on each of task 4's 15 anchored states; `PARTS` 4, at most 10 envs each | ~3 h for 960 episodes on 2 GPUs |
+| `replay`, `labels` | Each imagined rollout replayed in LIBERO after its real source's actions up to the anchor; its sim success is the label (`all/replay_judge.jsonl`) | 50 envs | ~9 h for 960 episodes |
+| `select` | Sim successes of this run and of `POOL`, at most `CAP` per state (random, `SEED`), as one LeRobot dataset cut at the first sim success, on WM frames | `CAP` 16 | minutes |
+| `sft` | Fine-tune the base for 10k steps (lr 1e-4 cosine, 500 warmup, batch 256) on the task's demo and the imagined data at 50/50 (`data.task_ids=[TASK]`) | `SFT_SEEDS` 1000 | ~3 h |
+| `eval` | Base (unless `BASE_EVAL`) and every SFT run on the task's 50 test states, one pass per test seed | `TEST_SEEDS` 0,1,42 | ~5 min per pass |
+| `report` | `report.md`: the task's test SR, Failure-anchored minus Base, and the kept data | — | seconds |
+
+The first run of this setup, on task 4, is recorded in [`experiments/task4_focus.md`](experiments/task4_focus.md).
+
+### Multi-task protocol
+
+This protocol is not the default; its settings will be revisited after the focused-task experiments.[^multitask]
 `run_protocol.sh` runs one experiment end to end with fixed settings, so two runs differ only in the settings recorded in their `protocol.json`.
 It starts from the base policy (ep1 @ 30k) and the stock WM, and compares three arms on the test states: **Base**, **Demos only**, and **Demos + imagined**.
 The defaults are the ep1 setup: 1 LIBERO demo per task (`DEMOS_PER_TASK`) and `real_val_ep1_seeds0-1-2-42` as the validation run (`VAL_REAL`).
@@ -250,15 +292,13 @@ A policy acting on imagined frames does not reproduce the same trajectory in the
 Ask the project owner before changing any of these.
 
 - **State split.** Imagination / validation / test as in [Data splits](#data-splits); never roll out, imagine, or tune on test.
-- **Task coverage.** Imagine and curate data from every task.
-  Each task's open-loop disagreement rate is monitored, not used to choose which tasks to imagine.
-- **Evaluation.** Report SR on the 500 test states, one rollout per state for each of the test seeds 0, 1, 42 (150 episodes per task per model). A test seed sets the LIBERO env seeds and the policy's sampling noise.
+- **Task coverage.** Focus on one low-success task, task 4 by default: imagine, curate data, fine-tune and evaluate on it alone; no cross-task evaluation.[^multitask]
+- **Evaluation.** Report SR on the focused task's 50 test states, one rollout per state for each of the test seeds 0, 1, 42 (150 episodes per model). A test seed sets the LIBERO env seeds and the policy's sampling noise.
 - **Real rollouts.** Collect real rollouts as one pass per seed, one rollout per state each (real seeds 0, 1, 2, 42 on the imagination states). An episode is named by its state and seed (`state_<id>_seed_<s>`), an imagined one by its state and sample (`state_<id>_sample_<k>`); runs with reruns are not read.
-- **Training seeds.** Train each SFT arm with the SFT seeds 1000, 42, 1001 (`actor.seed`) on the same data, and evaluate every run on all test seeds.
-- **Filtering.** An absolute success floor, then within-group top-k: 8 imagined rollouts per state, keeping the 4 judged successes with the highest mean score.
-  Never rank alone, because the best of an all-failure group is still a failure.
-  The floor is Robometer alone, with the judge settings of [targeted imagination](experiments/targeted.md), not recalibrated.
-- **Start step.** Imagination starts from the real reset frame by default; [failure anchors](#failure-anchors) (`ANCHOR_METHOD`) are an opt-in arm, which imagines only from anchored states.
+- **Arms.** Base and Failure-anchored. There is no Demos only arm; gains are stated against Base.
+- **Training seeds.** Train with SFT seed 1000 (`actor.seed`), and evaluate the run on all test seeds.
+- **Filtering.** Sim labels: keep the imagined rollouts whose LIBERO replay succeeds, at most 16 per state. Add imagination rounds (more samples per state) when too few succeed.
+- **Start step.** Imagination starts only from [failure anchors](#failure-anchors) of failed real episodes (`--no-anchor-successes`); states without one get no imagined rollouts.
 - **Training frames.** The policy trains on imagined frames and has no real-frame replay arm.
 - **Fine-tuning.** Only the WM is fine-tuned, on real rollouts. Robometer is used off the shelf.
 
@@ -277,14 +317,14 @@ Ask the project owner before changing any of these.
 
 Every results section leads with one comparison table in this format:
 
-| Test SR (3 test seeds, 150 episodes per task per model) | Base | Demos only | Demos + imagined | Oracle (demos + real successes) |
-|---|---|---|---|---|
-| **All 10** | **x%** | **x%** | **x%** | **x%** |
+| Test SR (3 test seeds, 150 episodes per task per model) | Base | Failure-anchored |
+|---|---|---|
+| **Task 4** | **x%** | **x%** |
 
 - **Header cell.** The evaluation setting: seeds and episodes per task.
-- **Columns.** Base and Demos only first, then one column per data arm, named by its training data.
-- **Rows.** The tasks that received extra data, the remaining tasks, then all 10 in bold. A group's SR is the mean of its tasks' SRs, to one decimal. When every task received data, keep only the all-10 row.
-- **Below the table.** Each arm's SR per SFT seed and per test seed, then each arm minus demos only, with 95% paired bootstrap intervals over states (a state's SR is its mean over all of the arm's episodes). A per-task table, if any, comes after. Report success at any step only.
+- **Columns.** Base first, then one column per data arm, named by its training data. No Demos only column.
+- **Rows.** The focused task in bold (`report.py --tasks`).
+- **Below the table.** Each arm's SR per SFT seed and per test seed, then each arm minus Base, with 95% paired bootstrap intervals over states (a state's SR is its mean over all of the arm's episodes). Report success at any step only.
 
 ## Data and results
 
@@ -304,7 +344,10 @@ Run records live under [`experiments/`](experiments/), one file per topic, newes
 
 | Topic | File |
 |---|---|
+| Task 4 focus: failure-anchored imagination, sim labels, task-4 fine-tune (2026-11-28) | [`experiments/task4_focus.md`](experiments/task4_focus.md) |
 | Broad imagination under the protocol (2026-11-10) | [`experiments/broad_protocol.md`](experiments/broad_protocol.md) |
 | Broad imagination, episode vs chunk level; targeted vs broad (2026-11-07, 2026-11-09) | [`experiments/broad.md`](experiments/broad.md) |
 | Targeted imagination on tasks 1, 3, 9; stock-WM open-loop disagreement (2026-11-05, 2026-11-06) | [`experiments/targeted.md`](experiments/targeted.md) |
 | Early image-only policy and Robometer on held-out states (2026-11-02; superseded by Multitask DiT) | [`experiments/base_robometer.md`](experiments/base_robometer.md) |
+
+[^multitask]: The multi-task settings (imagining every task, evaluating on all 500 test states, three SFT seeds, judge-based filtering, and `run_protocol.sh`) will be revisited after the focused-task experiments.

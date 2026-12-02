@@ -25,6 +25,7 @@ adds the kept episodes and frames per task of ``export_imagined.py`` datasets,
 ``--anchors`` the alarm rates of an ``anchor/select.py`` output
 (``anchor/compare_anchors.py``'s rate table), ``--replay-kept`` the sim success and
 failure of the kept episodes' open-loop replay (a ``replay_kept.py`` report), and
+``--tasks`` keeps only those tasks' states, and
 ``--fidelity`` the open-loop table of a ``wm_fidelity.py`` report. Writes
 ``<out>.md`` and ``<out>.json``.
 """
@@ -107,6 +108,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reference", default="Demos only")
     parser.add_argument("--out", required=True, help="Output path without suffix.")
     parser.add_argument("--selections", nargs="*", default=[])
+    parser.add_argument(
+        "--tasks", type=int, nargs="+", default=None, help="Only these task ids."
+    )
     parser.add_argument("--anchors", default=None, help="anchors.json.")
     parser.add_argument(
         "--replay-kept", default=None, help="replay_kept.py report.json."
@@ -154,7 +158,12 @@ def main() -> None:
                     f"got {found}."
                 )
     records = {
-        name: [r for rows in runs.values() for r in rows]
+        name: [
+            r
+            for rows in runs.values()
+            for r in rows
+            if args.tasks is None or r["task_id"] in args.tasks
+        ]
         for name, runs in by_seed.items()
     }
     train_seeds = {
@@ -169,6 +178,7 @@ def main() -> None:
             raise ValueError(f"Expected arm {name} on the same states as the others.")
     tasks = sorted(set(task_of.values()))
     per_task_episodes = len(states) * len(seeds) // len(tasks)
+    scope = f"All {len(tasks)}" if len(tasks) > 1 else f"Task {tasks[0]}"
     title = f"Test SR ({len(seeds)} test seeds, {per_task_episodes} episodes per task per model)"
 
     report = {
@@ -229,7 +239,12 @@ def main() -> None:
         lines += [f"## {label}", ""]
         lines += table(
             [title, *arms],
-            [["**All 10**", *(f"**{overall[n]:.1f}%**" for n in arms)]],
+            [
+                [
+                    f"**{scope}**",
+                    *(f"**{overall[n]:.1f}%**" for n in arms),
+                ]
+            ],
         )
         lines.append("")
         for name in arms:
