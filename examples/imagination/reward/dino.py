@@ -14,8 +14,8 @@
 
 """DINO success head: a transformer over frozen DINOv3 clip tokens and a CLIP text token.
 
-A clip is ``CLIP_FRAMES`` frames ``FRAME_STRIDE`` steps apart, one ending every
-``WINDOW_SPACING`` steps. Each frame is the DINOv3 ViT-S/16 CLS token plus its
+A clip is ``CLIP_FRAMES`` frames ``--frame-stride`` steps apart (default
+``FRAME_STRIDE``; ``best.pt`` records it), one ending every ``WINDOW_SPACING`` steps. Each frame is the DINOv3 ViT-S/16 CLS token plus its
 16 x 16 patch grid pooled to 8 x 8; the instruction is the CLIP text
 ``pooler_output`` the Multitask DiT conditions on. DINOv3 is gated on the Hugging
 Face Hub: set ``HF_TOKEN`` when ``HF_HOME`` does not hold the login token.
@@ -23,8 +23,9 @@ Face Hub: set ``HF_TOKEN`` when ``HF_HOME`` does not hold the login token.
 Training caches the frame tokens of every episode in the sources file
 (``<features>/<kind>_<tag>/<episode>.npy``, float16) and the text features
 (``<features>/text.pt``), then trains the head on train-split windows: each batch
-is half real and half imagined windows, each half half successes. The checkpoint
-with the best val balanced accuracy (mean over real and imagined) is ``best.pt``.
+is half real and half generated (imagined or WM-replay) windows, each half half
+successes, or all real when there are no generated ones. The checkpoint with the best
+val balanced accuracy (mean over real and generated) is ``best.pt``.
 """
 
 import argparse
@@ -42,18 +43,17 @@ from torch.utils.data import DataLoader, Dataset
 
 from examples.imagination.reward import logger
 from examples.imagination.reward.data import (
-    FIRST_END,
     FRAME_STRIDE,
     IGNORE,
-    NUM_FEATURE_FRAMES,
-    WINDOW_ENDS,
     WINDOW_SPACING,
     Episode,
     build_episodes,
     feature_indices,
     feature_path,
     load_sources,
+    num_feature_frames,
     save_table,
+    window_ends,
 )
 from examples.imagination.reward.model import BaseRewardModel
 
@@ -178,6 +178,7 @@ class DinoRewardModel(BaseRewardModel):
         self.weights, self.device = str(Path(weights).resolve()), device
         checkpoint = torch.load(Path(weights) / "best.pt", map_location=device)
         self.step = checkpoint["step"]
+        self.stride = checkpoint.get("frame_stride", FRAME_STRIDE)
         self.head = SuccessHead(HeadConfig(**checkpoint["head"])).to(device).eval()
         self.head.load_state_dict(checkpoint["model"])
         self.dino = load_dino(device)
@@ -189,7 +190,11 @@ class DinoRewardModel(BaseRewardModel):
         return cls(args.weights, args.device)
 
     def describe(self) -> dict:
-        return {"weights": self.weights, "checkpoint_step": self.step}
+        return {
+            "weights": self.weights,
+            "checkpoint_step": self.step,
+            "frame_stride": self.stride,
+        }
 
     @torch.no_grad()
     def score(self, paths: list[Path]) -> list[dict]:
@@ -197,14 +202,14 @@ class DinoRewardModel(BaseRewardModel):
         for path in paths:
             with np.load(path) as episode:
                 task = str(episode["task"].item())
-                frames = episode["frames"][::FRAME_STRIDE]
+                frames = episode["frames"][:: self.stride]
                 num_steps = len(episode["actions"])
-            if num_steps % WINDOW_SPACING or num_steps < FIRST_END:
+            ends = window_ends(self.stride, num_steps)
+            if num_steps % WINDOW_SPACING or not ends:
                 raise ValueError(
                     f"Expected a multiple of {WINDOW_SPACING} steps, at least "
-                    f"{FIRST_END}, in {path.name}; got {num_steps}."
+                    f"{window_ends(self.stride)[0]}, in {path.name}; got {num_steps}."
                 )
-            ends = list(range(FIRST_END, num_steps + 1, WINDOW_SPACING))
             if task not in self.text:
                 self.text[task] = text_features(
                     self.tokenizer, self.text_model, [task]
@@ -212,7 +217,9 @@ class DinoRewardModel(BaseRewardModel):
             # float16 like the cached tokens the head trained on
             tokens = frame_tokens(self.dino, torch.from_numpy(frames).to(self.device))
             tokens = tokens.half().float()
-            clips = torch.stack([tokens[feature_indices(end)] for end in ends])
+            clips = torch.stack(
+                [tokens[feature_indices(end, self.stride)] for end in ends]
+            )
             text = self.text[task].expand(len(ends), -1)
             with head_autocast(self.device):
                 probs = torch.sigmoid(self.head(clips, text).float()).cpu().numpy()
@@ -232,6 +239,7 @@ class DinoRewardModel(BaseRewardModel):
         parser.add_argument("--dropout", type=float, default=0.1)
         parser.add_argument("--eval-every", type=int, default=250)
         parser.add_argument("--patience", type=int, default=5)
+        parser.add_argument("--frame-stride", type=int, default=FRAME_STRIDE)
         parser.add_argument("--seed", type=int, default=0)
         parser.add_argument("--split-seed", type=int, default=0)
         parser.add_argument(
@@ -246,8 +254,8 @@ class DinoRewardModel(BaseRewardModel):
 
 
 class FrameDataset(Dataset):
-    def __init__(self, jobs: list[tuple[str, Path]]):
-        self.jobs = jobs
+    def __init__(self, jobs: list[tuple[str, Path]], stride: int):
+        self.jobs, self.stride = jobs, stride
 
     def __len__(self) -> int:
         return len(self.jobs)
@@ -255,13 +263,14 @@ class FrameDataset(Dataset):
     def __getitem__(self, i: int):
         npz, out = self.jobs[i]
         with np.load(npz) as episode:
-            frames = episode["frames"][::FRAME_STRIDE]
-        if len(frames) != NUM_FEATURE_FRAMES:
+            frames = episode["frames"][:: self.stride]
+        if len(frames) != num_feature_frames(self.stride):
             raise ValueError(
-                f"Expected {NUM_FEATURE_FRAMES} frames at stride {FRAME_STRIDE} in "
-                f"{npz}, got {len(frames)}."
+                f"Expected {num_feature_frames(self.stride)} frames at stride "
+                f"{self.stride} in {npz}, got {len(frames)}."
             )
-        return torch.from_numpy(np.ascontiguousarray(frames)), str(out)
+        # numpy, not a tensor: worker tensors pass through /dev/shm, which can run out
+        return np.ascontiguousarray(frames), str(out)
 
 
 @torch.no_grad()
@@ -283,6 +292,7 @@ def cache_features(
     device: str,
     batch_episodes: int,
     workers: int,
+    stride: int,
 ) -> None:
     features.mkdir(parents=True, exist_ok=True)
     cache_text([e.task for e in episodes], features / "text.pt", device)
@@ -296,18 +306,19 @@ def cache_features(
         return
     model = load_dino(device)
     loader = DataLoader(
-        FrameDataset(jobs),
+        FrameDataset(jobs, stride),
         batch_size=batch_episodes,
         num_workers=workers,
         collate_fn=lambda batch: batch,
+        timeout=600,
     )
-    done = 0
+    done, per_episode = 0, num_feature_frames(stride)
     for batch in loader:
-        frames = torch.cat([f for f, _ in batch]).to(device, non_blocking=True)
+        frames = torch.from_numpy(np.concatenate([f for f, _ in batch])).to(device)
         tokens = frame_tokens(model, frames).cpu().numpy().astype(np.float16)
         for i, (_, out) in enumerate(batch):
             Path(out).parent.mkdir(parents=True, exist_ok=True)
-            part = tokens[i * NUM_FEATURE_FRAMES : (i + 1) * NUM_FEATURE_FRAMES]
+            part = tokens[i * per_episode : (i + 1) * per_episode]
             tmp = Path(out).with_suffix(".tmp.npy")
             np.save(tmp, part)
             tmp.rename(out)
@@ -320,7 +331,9 @@ def cache_features(
 class FeatureBank:
     """Cached frame tokens and text features of a set of episodes on one device."""
 
-    def __init__(self, episodes: list[Episode], features: Path, device: str):
+    def __init__(
+        self, episodes: list[Episode], features: Path, device: str, stride: int
+    ):
         text = torch.load(features / "text.pt")
         tasks = sorted({e.task for e in episodes})
         missing = [t for t in tasks if t not in text]
@@ -335,6 +348,12 @@ class FeatureBank:
                 features, episodes[0].kind, episodes[0].tag, episodes[0].episode
             )
         )
+        if len(first) != num_feature_frames(stride):
+            raise ValueError(
+                f"Expected {num_feature_frames(stride)} cached frames (stride {stride}) "
+                f"per episode in {features}, got {len(first)}; use a features "
+                "directory of this stride."
+            )
         self.tokens = torch.empty(
             (len(episodes), *first.shape), dtype=torch.float16, device=device
         )
@@ -344,7 +363,8 @@ class FeatureBank:
                 raise FileNotFoundError(f"Expected cached features at {path}.")
             self.tokens[i] = torch.from_numpy(np.load(path)).to(device)
         self.frames = torch.tensor(
-            [feature_indices(end) for end in WINDOW_ENDS], device=device
+            [feature_indices(end, stride) for end in window_ends(stride)],
+            device=device,
         )
 
     def clips(self, episode: torch.Tensor, window: torch.Tensor):
@@ -455,7 +475,9 @@ def train_head(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     sources = load_sources(args.sources)
-    episodes, counts = build_episodes(sources, args.split_seed, args.imagined_labels)
+    episodes, counts = build_episodes(
+        sources, args.split_seed, args.imagined_labels, args.frame_stride
+    )
     save_table(episodes, out / "episodes.jsonl")
     logger.info(f"Imagined label counts: {counts}")
     features = Path(sources["features"])
@@ -465,13 +487,14 @@ def train_head(args: argparse.Namespace) -> None:
         args.device,
         args.encode_batch_episodes,
         args.encode_workers,
+        args.frame_stride,
     )
 
     labeled = [e for e in episodes if e.label_source != "dropped"]
     train = [e for e in labeled if e.split == "train"]
     val = [e for e in labeled if e.split == "val"]
-    train_bank = FeatureBank(train, features, args.device)
-    val_bank = FeatureBank(val, features, args.device)
+    train_bank = FeatureBank(train, features, args.device, args.frame_stride)
+    val_bank = FeatureBank(val, features, args.device, args.frame_stride)
     train_table = window_table(train, args.device)
     val_table = window_table(val, args.device)
     sampler = BalancedSampler(train_table, args.batch_size, args.seed)
@@ -534,6 +557,7 @@ def train_head(args: argparse.Namespace) -> None:
                         "head": asdict(cfg),
                         "step": step + 1,
                         "val": result,
+                        "frame_stride": args.frame_stride,
                     },
                     out / "best.pt",
                 )

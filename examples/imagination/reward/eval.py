@@ -15,6 +15,8 @@
 """TPR and TNR of a reward model on the evaluation sets of an episode table.
 
 - ``eval_<tag>``, ``real_test_<tag>``: against the sim's success, held to ``BAR``;
+- ``wmreplay_test_<tag>``: test-split WM replays against their twins' sim success,
+  held to ``BAR``;
 - ``replay_test``: test-split imagined episodes against the LIBERO replay of their
   actions, reported only: the replay often ends otherwise than the world model's
   video, so even a perfect judge of the video fails it;
@@ -85,6 +87,15 @@ def evaluation_sets(
                 e
                 for e in episodes
                 if e.kind == "real" and e.tag == tag and e.split == "test"
+            ],
+            "sim",
+        )
+    for tag in sorted({e.tag for e in episodes if e.kind == "wmreplay"}):
+        sets[f"wmreplay_test_{tag}"] = (
+            [
+                e
+                for e in episodes
+                if e.kind == "wmreplay" and e.tag == tag and e.split == "test"
             ],
             "sim",
         )
