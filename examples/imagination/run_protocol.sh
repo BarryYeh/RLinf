@@ -31,10 +31,10 @@
 #   replay_kept    each kept episode replayed open loop in LIBERO after its real
 #                  source's actions up to the anchor, in at most ENV_BUDGET envs;
 #                  replay_kept/report.json: sim success and failure per task
-#   sft            demos only, and demos + imagined at 50/50 (equal weight per task),
-#                  one run per SFT_SEEDS seed
-#   eval           base, and each SFT run of demos and imagined, on the test states,
-#                  one pass per TEST_SEEDS seed
+#   sft_imagined   demos + imagined at 50/50 (equal weight per task), one run per
+#                  SFT_SEEDS seed
+#   eval_*         base, and each SFT run, on the test states, one pass per TEST_SEEDS
+#                  seed
 #   monitor        open-loop replay of the validation run, judged on both sides
 #   report         report.md / report.json, with the anchor and replay_kept tables
 #
@@ -64,7 +64,7 @@ JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
 ENV_BUDGET=${ENV_BUDGET:-60}  # LIBERO envs at once in replay_kept
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
 TEST_TRIALS=${TEST_TRIALS:-}  # test trials per task, empty = all 50
-SFT_SEEDS=${SFT_SEEDS:-1000,42,1001}  # actor.seed of each SFT run per arm
+SFT_SEEDS=${SFT_SEEDS:-1000,42,1001}  # actor.seed of each SFT run
 MONITOR=${MONITOR:-1}
 ROBOMETER_VENV=${ROBOMETER_VENV:-$DS/venvs/robometer}
 SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL REAL_SEEDS N KEEP
@@ -193,38 +193,34 @@ from common import recorded_num_envs; print(recorded_num_envs('$RUN/real'))") ||
     > "$out/report.log" 2>&1
 }
 
-sft() {  # sft demos|imagined: <RUN>/sft/<arm>/seed_<t> per SFT seed
-  local arm=$1 paths=$DEMOS ept=$DEMOS_PER_TASK t datasets=() w weights data out
-  data=("data.train_data_paths=$DEMOS" "data.episodes_per_task=$DEMOS_PER_TASK")
-  if [ "$arm" = imagined ]; then
-    # Tasks without a kept episode get no dataset; the others share half the batch.
-    for t in "$RUN"/lerobot_imagined/task_*; do
-      [ "$($PY -c "import json; print(json.load(open('$t/selection.json'))['episodes'])")" -gt 0 ] \
-        && datasets+=("$t")
-    done
-    w=$($PY -c "print(0.5 / ${#datasets[@]})")
-    weights=0.5
-    for t in "${datasets[@]}"; do paths+=",$t"; ept+=",null"; weights+=",$w"; done
-    data=("data.train_data_paths=[$paths]" "data.episodes_per_task=[$ept]"
-      "data.sampling_weights=[$weights]")
-  fi
+sft() {  # <RUN>/sft/imagined/seed_<t> per SFT seed, on demos + imagined
+  local paths=$DEMOS ept=$DEMOS_PER_TASK t datasets=() w weights=0.5 data out
+  # Tasks without a kept episode get no dataset; the others share half the batch.
+  for t in "$RUN"/lerobot_imagined/task_*; do
+    [ "$($PY -c "import json; print(json.load(open('$t/selection.json'))['episodes'])")" -gt 0 ] \
+      && datasets+=("$t")
+  done
+  w=$($PY -c "print(0.5 / ${#datasets[@]})")
+  for t in "${datasets[@]}"; do paths+=",$t"; ept+=",null"; weights+=",$w"; done
+  data=("data.train_data_paths=[$paths]" "data.episodes_per_task=[$ept]"
+    "data.sampling_weights=[$weights]")
   for t in ${SFT_SEEDS//,/ }; do
-    out=$RUN/sft/$arm/seed_$t
-    [ -f "$(sft_ckpt "$arm" "$t")" ] && continue
+    out=$RUN/sft/imagined/seed_$t
+    [ -f "$(sft_ckpt "$t")" ] && continue
     mkdir -p "$out"
     echo "${data[*]}" > "$out.log"
-    train_sft "$out" "$arm" "$t" "${data[@]}" >> "$out.log" 2>&1 || return 1
+    train_sft "$out" imagined "$t" "${data[@]}" >> "$out.log" 2>&1 || return 1
   done
 }
 
-sft_ckpt() {  # sft_ckpt <arm> <seed>
-  sft_weights "$RUN/sft/$1/seed_$2" "$1"
+sft_ckpt() {  # sft_ckpt <seed>
+  sft_weights "$RUN/sft/imagined/seed_$1" imagined
 }
 
-eval_arm() {  # eval_arm <arm>: <RUN>/eval/<arm>/train_<t> per SFT seed
+eval_sft() {  # <RUN>/eval/imagined/train_<t> per SFT seed
   local t
   for t in ${SFT_SEEDS//,/ }; do
-    test_eval "$1/train_$t" "$(sft_ckpt "$1" "$t")" || return 1
+    test_eval "imagined/train_$t" "$(sft_ckpt "$t")" || return 1
   done
 }
 
@@ -258,7 +254,7 @@ report() {
   [ -f "$RUN/anchors.json" ] && extra+=(--anchors "$RUN/anchors.json")
   [ -f "$RUN/replay_kept/report.json" ] && extra+=(--replay-kept "$RUN/replay_kept/report.json")
   $PY "$IMAGINATION/report.py" --out "$RUN/report" \
-    --arms "Base=$RUN/eval/base" "Demos only=$RUN/eval/demos" "Demos + imagined=$RUN/eval/imagined" \
+    --arms "Base=$RUN/eval/base" "Demos + imagined=$RUN/eval/imagined" \
     --selections "$RUN"/lerobot_imagined/task_* "${extra[@]}" > "$RUN/report.log" 2>&1
 }
 
@@ -269,15 +265,13 @@ stage imagine imagine
 stage judge judge_imagined "$RUN/imagined/all"
 stage export export_kept
 stage replay_kept replay_kept
-stage sft_demos sft demos
-stage sft_imagined sft imagined
+stage sft_imagined sft
 if [ -n "$BASE_EVAL" ]; then
   mkdir -p "$RUN/eval" && ln -sfn "$(realpath "$BASE_EVAL")" "$RUN/eval/base"
 else
   stage eval_base test_eval base "$BASE_CKPT"
 fi
-stage eval_demos eval_arm demos
-stage eval_imagined eval_arm imagined
+stage eval_imagined eval_sft
 [ "$MONITOR" = 1 ] && stage monitor monitor
 stage report report
 log "protocol finished: $RUN/report.md"

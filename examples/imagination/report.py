@@ -103,7 +103,7 @@ def success_rate(rows: list[dict], tasks: list[int]) -> float:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arms", nargs="+", required=True, help="<name>=<run dir>")
-    parser.add_argument("--reference", default="Demos only")
+    parser.add_argument("--reference", default="Base")
     parser.add_argument("--out", required=True, help="Output path without suffix.")
     parser.add_argument("--selections", nargs="*", default=[])
     parser.add_argument(
