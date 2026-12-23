@@ -25,9 +25,24 @@ a LIBERO replay of one.
 """
 
 import json
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+
+REPO_PATH = Path(__file__).resolve().parents[2]
+DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
+EPISODE_KEYS = ("seed", "sample")
+SAVE_THREADS = 8
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in Path(path).read_text().splitlines() if line]
+
+
+def write_jsonl(path: Path, rows: list[dict]) -> None:
+    Path(path).write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
 def parse_ids(spec: str) -> list[int]:
@@ -46,30 +61,44 @@ def imagined_name(state_id: int, sample: int) -> str:
     return f"state_{state_id:03d}_sample_{sample}"
 
 
+def episode_key(episode, name: str = "an episode record") -> str:
+    """Which of ``EPISODE_KEYS`` identifies ``episode``, a record or an open npz."""
+    keys = [k for k in EPISODE_KEYS if k in episode]
+    if len(keys) != 1:
+        raise ValueError(
+            f"Expected one of {EPISODE_KEYS} in {name}, found {keys or 'neither'}."
+        )
+    return keys[0]
+
+
 def episode_name(record: dict) -> str:
     """The file name of ``record``'s episode, from its ``seed`` or ``sample``."""
-    if ("seed" in record) == ("sample" in record):
-        raise ValueError(
-            f"Expected exactly one of seed and sample in an episode record, got "
-            f"{sorted(record)}."
-        )
-    if "sample" in record:
+    if episode_key(record) == "sample":
         return imagined_name(record["state_id"], record["sample"])
     return real_name(record["state_id"], record["seed"])
 
 
-def load_policy(model_cfg: str, ckpt: str, num_chunks_per_episode: int):
-    """The policy of ``model_cfg`` with SFT weights ``ckpt``, on CUDA in eval mode."""
+def load_policy(model_cfg: str, ckpt: str):
+    """The policy of ``model_cfg`` with SFT weights ``ckpt``, on CUDA in eval mode.
+
+    Its frame history never restarts by itself: call ``reset`` before each episode.
+    """
     import torch
     from omegaconf import OmegaConf
 
     from rlinf.models import get_model
 
-    cfg = OmegaConf.load(model_cfg)
-    cfg.obs_history_reset_interval = num_chunks_per_episode
-    policy = get_model(cfg)
+    policy = get_model(OmegaConf.load(model_cfg))
     policy.load_state_dict(torch.load(ckpt, map_location="cpu"))
     return policy.to("cuda").eval()
+
+
+def state_rates(records: list[dict]) -> dict[int, float]:
+    """Each init state's success rate over its ``records``, in state order."""
+    by_state = defaultdict(list)
+    for r in records:
+        by_state[r["state_id"]].append(r["success"])
+    return {s: float(np.mean(v)) for s, v in sorted(by_state.items())}
 
 
 def save_episode(out: Path, record: dict, **arrays: np.ndarray) -> None:
@@ -78,6 +107,12 @@ def save_episode(out: Path, record: dict, **arrays: np.ndarray) -> None:
         **arrays,
         **{k: np.asarray(v) for k, v in record.items()},
     )
+
+
+def save_episodes(out: Path, episodes: list[tuple[dict, dict]]) -> None:
+    """``save_episode`` each ``(record, arrays)``, compressing them in parallel."""
+    with ThreadPoolExecutor(SAVE_THREADS) as pool:
+        list(pool.map(lambda e: save_episode(out, e[0], **e[1]), episodes))
 
 
 def write_summary(out: Path, records: list[dict], **meta) -> dict:

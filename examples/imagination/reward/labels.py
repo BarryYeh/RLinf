@@ -37,7 +37,8 @@ from pathlib import Path
 import numpy as np
 
 from examples.imagination.reward import logger
-from examples.imagination.reward.data import read_jsonl
+
+from ..common import read_jsonl, write_jsonl
 
 FPS = 20
 TEMPLATE = Path(__file__).with_name("label_page.html")
@@ -409,7 +410,7 @@ def import_labels(args: argparse.Namespace) -> None:
                 "time": doc.get("time"),
             }
         )
-    Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_jsonl(args.out, rows)
     counts = {
         k: sum(r["label"] == k for r in rows) for k in ("success", "failure", "unclear")
     }

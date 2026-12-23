@@ -44,14 +44,10 @@
 set -uo pipefail
 
 RUN=$(realpath -m "${1:?usage: run_protocol.sh <run_dir>}")
-REPO=$(realpath "$(dirname "$0")/../..")
-DS=$HOME/datastorage
+# shellcheck source=examples/imagination/protocol_lib.sh
+source "$(dirname "$0")/protocol_lib.sh"
 
-BASE_CKPT=${BASE_CKPT:-$DS/runs/rlinf/20261102-multitask_dit_sweep/ep1/libero_spatial_sft_multitask_dit_ep1/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt}
-MODEL_CFG=${MODEL_CFG:-$REPO/examples/embodiment/config/model/multitask_dit.yaml}
 WM_CKPT=${WM_CKPT:-$DS/models/RLinf-OpenSora-LIBERO-Spatial}
-STATES=${STATES:-$DS/datasets/libero_spatial_states}
-DEMOS=${DEMOS:-$DS/datasets/libero}
 DEMOS_PER_TASK=${DEMOS_PER_TASK:-1}
 VAL_REAL=${VAL_REAL:-$DS/datasets/dream/real/real_val_ep1_seeds0-1-2-42}
 REAL_SEEDS=${REAL_SEEDS:-0,1,2,42}  # real rollout seeds, one rollout per imagination state each
@@ -65,23 +61,12 @@ ANCHOR_ARGS=${ANCHOR_ARGS:-}      # more anchor/select.py options, e.g. "--windo
 # A reward/train.py dino run whose head judges the imagined rollouts; JUDGE_HEAD= (empty)
 # = Robometer, as in run dirs from before the head.
 JUDGE_HEAD=${JUDGE_HEAD-$DS/runs/imagination/reward_classifier/runs/dino_lr1e-4}
-SEED=${SEED:-0}
-PARTS=${PARTS:-4}
-NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
 ENV_BUDGET=${ENV_BUDGET:-60}  # LIBERO envs at once in replay_kept
 TRIALS=${TRIALS:-}            # imagination trials per task, empty = all
 TEST_TRIALS=${TEST_TRIALS:-}  # test trials per task, empty = all 50
-TEST_SEEDS=${TEST_SEEDS:-0,1,42}  # test seeds, one rollout per test state each
 SFT_SEEDS=${SFT_SEEDS:-1000,42,1001}  # actor.seed of each SFT run per arm
-SFT_STEPS=${SFT_STEPS:-10000}
 MONITOR=${MONITOR:-1}
-BASE_EVAL=${BASE_EVAL:-}      # a finished test eval of BASE_CKPT to reuse, empty = run it
-MAIN_VENV=${MAIN_VENV:-$REPO/.venv}
-OPENSORA_VENV=${OPENSORA_VENV:-$DS/venvs/opensora}
 ROBOMETER_VENV=${ROBOMETER_VENV:-$DS/venvs/robometer}
-export HF_HOME=${HF_HOME:-$DS/cache/huggingface}
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$REPO
-CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
 SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL REAL_SEEDS N KEEP
   SEED PARTS TRIALS TEST_TRIALS TEST_SEEDS SFT_SEEDS SFT_STEPS MONITOR BASE_EVAL)
 # Recorded only when set, so run dirs from before the setting still resume.
@@ -89,47 +74,7 @@ SETTINGS=(BASE_CKPT MODEL_CFG WM_CKPT STATES DEMOS DEMOS_PER_TASK VAL_REAL REAL_
   ANCHOR_FIT_ARGS ANCHOR_ARGS)
 [ -z "$JUDGE_HEAD" ] || SETTINGS+=(JUDGE_HEAD)
 
-IMAGINATION=$REPO/examples/imagination
-PY=$MAIN_VENV/bin/python
-mkdir -p "$RUN"
-cd "$REPO"
-log() { echo "$(date '+%F %T') $*" | tee -a "$RUN/pipeline.log"; }
-fail() { log "FAILED: $*"; exit 1; }
-
-# Records the settings on the first run and refuses a mismatch later.
-settings=$(for name in "${SETTINGS[@]}"; do printf '%s\t%s\n' "$name" "${!name}"; done)
-SETTINGS_TSV="$settings" GIT_HEAD=$(git rev-parse HEAD) GIT_DIFF=$(git diff --stat HEAD | tail -1) \
-  $PY - "$RUN/protocol.json" <<'EOF' || exit 1
-import json, os, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-settings = dict(line.split("\t", 1) for line in os.environ["SETTINGS_TSV"].splitlines())
-if path.exists():
-    recorded = json.loads(path.read_text())["settings"]
-    # Retired: start points come only from anchors.json; 0 was the reset frame.
-    if recorded.pop("ANCHOR_STEP", "0") != "0":
-        sys.exit(f"Expected ANCHOR_STEP 0 in {path}; a fixed start step is no longer supported.")
-    if recorded != settings:
-        diff = {k: (recorded.get(k), v) for k, v in settings.items() if recorded.get(k) != v}
-        sys.exit(f"Expected the settings recorded in {path}, found changes {diff}; use a new run dir.")
-else:
-    git = {"head": os.environ["GIT_HEAD"], "diff_stat": os.environ["GIT_DIFF"]}
-    path.write_text(json.dumps({"settings": settings, "git": git}, indent=2))
-EOF
-
-# Runs "$@" as stage $1 unless it is done.
-stage() {
-  local name=$1
-  shift
-  if [ -f "$RUN/$name.done" ]; then
-    log "$name: done before, skipping"
-    return 0
-  fi
-  log "$name: start"
-  "$@" || fail "$name"
-  touch "$RUN/$name.done"
-  log "$name: done"
-}
+record_settings "${SETTINGS[@]}"
 
 judge() {
   "$ROBOMETER_VENV/bin/python" -m examples.imagination.reward.judge --model robometer \
@@ -205,9 +150,8 @@ for p in range(parts):
       > "$RUN/imagined/part_$p.log" 2>&1 &
     pids+=($!)
   done
-  for p in "${pids[@]}"; do wait "$p" || return 1; done
-  mkdir -p "$RUN/imagined/all/episodes"
-  ln -sf "$RUN"/imagined/part_*/episodes/*.npz "$RUN/imagined/all/episodes/"
+  wait_all "${pids[@]}" || return 1
+  link_parts "$RUN/imagined"
 }
 
 export_kept() {
@@ -220,7 +164,7 @@ export_kept() {
       > "$RUN/lerobot_imagined.task_$t.log" 2>&1 &
     pids+=($!)
   done
-  for t in "${pids[@]}"; do wait "$t" || return 1; done
+  wait_all "${pids[@]}"
 }
 
 replay_kept() {
@@ -243,7 +187,7 @@ from common import recorded_num_envs; print(recorded_num_envs('$RUN/real'))") ||
     pids+=($!)
     parts+=("$out/part_$p")
   done
-  for p in "${pids[@]}"; do wait "$p" || return 1; done
+  wait_all "${pids[@]}" || return 1
   $PY "$IMAGINATION/replay_kept.py" --replays "${parts[@]}" \
     --datasets "$RUN"/lerobot_imagined/task_* --out "$out/report.json" \
     > "$out/report.log" 2>&1
@@ -269,21 +213,12 @@ sft() {  # sft demos|imagined: <RUN>/sft/<arm>/seed_<t> per SFT seed
     [ -f "$(sft_ckpt "$arm" "$t")" ] && continue
     mkdir -p "$out"
     echo "${data[*]}" > "$out.log"
-    EMBODIED_PATH=$REPO/examples/sft REPO_PATH=$REPO $PY examples/sft/train_vla_sft.py \
-      --config-path "$REPO/examples/sft/config/" --config-name libero_spatial_sft_multitask_dit \
-      runner.logger.log_path="$out" runner.logger.experiment_name="$arm" \
-      runner.max_steps="$SFT_STEPS" runner.save_interval="$SFT_STEPS" \
-      actor.seed="$t" actor.micro_batch_size=64 actor.global_batch_size=256 \
-      actor.model.model_path="$BASE_CKPT" \
-      actor.optim.lr=1.0e-4 actor.optim.lr_warmup_steps=500 \
-      actor.optim.total_training_steps="$SFT_STEPS" \
-      "${data[@]}" data.cache_dir="$CACHE_DIR" \
-      >> "$out.log" 2>&1 || return 1
+    train_sft "$out" "$arm" "$t" "${data[@]}" >> "$out.log" 2>&1 || return 1
   done
 }
 
 sft_ckpt() {  # sft_ckpt <arm> <seed>
-  echo "$RUN/sft/$1/seed_$2/$1/checkpoints/global_step_$SFT_STEPS/actor/model_state_dict/full_weights.pt"
+  sft_weights "$RUN/sft/$1/seed_$2" "$1"
 }
 
 eval_arm() {  # eval_arm <arm>: <RUN>/eval/<arm>/train_<t> per SFT seed

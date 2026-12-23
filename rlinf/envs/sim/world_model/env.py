@@ -308,13 +308,13 @@ class WorldModelEnv:
         """
         episode_data = self.dataset[episode_idx]
 
-        # Get first frame from start_items
         if len(episode_data["start_items"]) == 0:
             raise ValueError(f"Empty start_items for episode {episode_idx}")
 
+        # The episode starts at the last frame: the only one, or with
+        # condition_on_init_history the frames up to the start.
         start_items = episode_data["start_items"]
-        first_frame = start_items[0]
-        start_frame = start_items[-1] if self.condition_on_init_history else first_frame
+        start_frame = start_items[-1]
         task_desc = str(episode_data.get("task", ""))
 
         if any("image" not in item for item in start_items):
@@ -328,21 +328,14 @@ class WorldModelEnv:
 
         action_dim = getattr(self.cfg, "action_dim", DEFAULT_ACTION_DIM)
 
-        if self.condition_on_init_history:
-            # Each frame is converted once: the normalization works in place. A file
-            # shorter than the window repeats its first frame in the leading slots.
-            history = [
-                self._to_condition_frame(item["image"])
-                for item in start_items[-self.condition_frame_length :]
-            ]
-            history = [history[0]] * (
-                self.condition_frame_length - len(history)
-            ) + history
-            env_img_tensor = torch.stack(history, dim=1)
-        else:
-            # Repeat to fill condition frames: [3, H, W] -> [3, condition_frame_length, H, W]
-            env_img_tensor = self._to_condition_frame(first_frame["image"]).unsqueeze(1)
-            env_img_tensor = env_img_tensor.repeat(1, self.condition_frame_length, 1, 1)
+        # Each frame is converted once: the normalization works in place. Fewer frames
+        # than the window repeat the first one in the leading slots.
+        history = [
+            self._to_condition_frame(item["image"])
+            for item in start_items[-self.condition_frame_length :]
+        ]
+        history = [history[0]] * (self.condition_frame_length - len(history)) + history
+        env_img_tensor = torch.stack(history, dim=1)
 
         env_condition_action = np.zeros(
             (self.condition_frame_length, action_dim), dtype=np.float32

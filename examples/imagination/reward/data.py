@@ -52,6 +52,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..common import load_records, read_jsonl
+
 CLIP_FRAMES = 8
 FRAME_STRIDE = 2  # steps between clip frames unless a head records its own
 WINDOW_SPACING = 8
@@ -106,14 +108,6 @@ def feature_path(features: Path, kind: str, tag: str, episode: str) -> Path:
 
 def load_sources(path: str) -> dict:
     return json.loads(Path(path).read_text())
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line]
-
-
-def write_jsonl(path: Path, rows: list[dict]) -> None:
-    Path(path).write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
 def human_labels(path: str | None) -> dict[str, dict]:
@@ -285,16 +279,12 @@ def _imagined_episodes(
             success, step, step_success = outcomes[name]
             window_labels, source = success_labels(step_success, ends), "replay"
             counts["replay"] += 1
-        elif human and human["label"] == "unclear":
-            success, step = replayed[name], -1
-            window_labels, source = [IGNORE] * len(ends), "dropped"
-            counts["dropped"] += 1
-        elif human:
+        elif human and human["label"] != "unclear":
             success = human["label"] == "success"
             step = human["success_step"] if success else -1
             window_labels, source = step_labels(step, ends), "human"
             counts["human"] += 1
-        elif bool(row["success"]) == replayed[name]:
+        elif not human and bool(row["success"]) == replayed[name]:
             success = replayed[name]
             step = row["success_step"] if success else -1
             window_labels, source = step_labels(step, ends, ROBOMETER_BAND), "agree"
@@ -345,7 +335,7 @@ def build_episodes(
     real_runs = {tag: Path(run) for tag, run in sources["real"].items()}
     trials: dict[int, set[int]] = {}
     for run in real_runs.values():
-        for record in json.loads((run / "summary.json").read_text())["episodes_list"]:
+        for record in load_records(run):
             trials.setdefault(record["task_id"], set()).add(record["trial_id"])
     splits = state_splits({t: list(v) for t, v in trials.items()}, seed)
     labels = human_labels(sources.get("human_labels"))

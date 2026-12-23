@@ -44,13 +44,12 @@ from omegaconf import OmegaConf
 
 from rlinf.utils.logging import get_logger
 
+from ..common import DEFAULT_MODEL_CFG
 from . import fiper
-from .score import SCORES, RealRun
+from .score import SCORES, RealRun, save_run_cache
 
 logger = get_logger()
 
-REPO_PATH = Path(__file__).resolve().parents[3]
-DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
 # Options recorded elsewhere in detector.json or not needed to apply it; the rest are
 # the methods' arguments, which select.py rebuilds.
 DETECTOR_ONLY = (
@@ -142,16 +141,11 @@ def main() -> None:
     # calibration run reuses these scores.
     cache_dir = out / "calibration"
     cache_dir.mkdir(exist_ok=True)
-    meta = json.dumps({"detector": str(out.resolve()), "fitted_at": fitted_at})
+    meta = {"detector": str(out.resolve()), "fitted_at": fitted_at}
     taus, fits = {}, {}
     for method in methods:
         raw, fits[method.name] = method.fit(run, calibrated, cache_dir)
-        np.savez(
-            cache_dir / f"{method.name}.npz",
-            names=np.array(run.names),
-            scores=raw,
-            meta=meta,
-        )
+        save_run_cache(cache_dir / f"{method.name}.npz", run, meta, scores=raw)
         taus[method.name] = {
             style: {
                 str(q): {

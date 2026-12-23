@@ -23,7 +23,7 @@
 - ``real_test_<tag>``: test-split real episodes, against the sim's success.
 
 ``human_test`` is the human-labeled part of the replay test sets, against the human
-label. ``robometer_judge.py`` judges a set into ``<run>/eval/<model>/<set>/``;
+label. ``reward/judge.py`` judges a set into ``<run>/eval/<model>/<set>/``;
 ``score`` reads those verdicts and writes ``<run>/eval/<model>/report.json`` with
 TPR and TNR per set and whether the bars (TPR >= 0.95, TNR >= 0.70) hold.
 """
@@ -33,16 +33,13 @@ import json
 import logging
 from pathlib import Path
 
-import numpy as np
+from examples.imagination.reward.data import build_episodes, load_sources
+from examples.imagination.reward.eval import BAR, passes, rates
 
-from examples.imagination.classifier.data import build_episodes, load_sources
+from ..common import read_jsonl
+from .export_rbm import DEFAULT_SOURCES
 
 logger = logging.getLogger(__name__)
-
-BAR = {"tpr": 0.95, "tnr": 0.70}
-DEFAULT_SOURCES = (
-    "/home/feng-en.yeh/datastorage/runs/imagination/reward_classifier/sources.json"
-)
 
 
 def eval_sets(sources: dict) -> dict[str, list]:
@@ -59,23 +56,10 @@ def eval_sets(sources: dict) -> dict[str, list]:
             sets.setdefault(judged, []).append((e, e.replay_success, judged))
             if e.label_source == "human":
                 sets.setdefault("human_test", []).append((e, e.success, judged))
-        else:
+        elif e.kind == "real":
             judged = f"real_test_{e.tag}"
             sets.setdefault(judged, []).append((e, e.success, judged))
     return sets
-
-
-def rates(pred: list[bool], ref: list[bool]) -> dict:
-    pred_a, ref_a = np.asarray(pred, bool), np.asarray(ref, bool)
-    pos, neg = int(ref_a.sum()), int((~ref_a).sum())
-    out = {
-        "tpr": float((pred_a & ref_a).sum() / pos) if pos else None,
-        "tnr": float((~pred_a & ~ref_a).sum() / neg) if neg else None,
-        "successes": pos,
-        "failures": neg,
-    }
-    out["passes"] = all(out[k] is not None and out[k] >= v for k, v in BAR.items())
-    return out
 
 
 def prepare(run: Path, sources: dict) -> None:
@@ -99,13 +83,12 @@ def score(run: Path, sources: dict, model: str) -> dict:
         for j in judged - set(verdicts):
             path = run / "eval" / model / j / "robometer_judge.jsonl"
             if path.exists():
-                verdicts[j] = {
-                    r["episode"]: r["success"] for r in map(json.loads, open(path))
-                }
+                verdicts[j] = {r["episode"]: r["success"] for r in read_jsonl(path)}
         if not all(j in verdicts and e.episode in verdicts[j] for e, _, j in members):
             continue
         pred = [verdicts[j][e.episode] for e, _, j in members]
-        report["sets"][name] = rates(pred, [ref for _, ref, _ in members])
+        result = rates(pred, [ref for _, ref, _ in members])
+        report["sets"][name] = {**result, "passes": passes(result)}
     path = run / "eval" / model / "report.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2))

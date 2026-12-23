@@ -47,10 +47,6 @@ def get_model_class(model_type: str) -> Any:
     return getattr(import_module(module_name), class_name)
 
 
-def get_model(model_type: str, **cfg: Any) -> Any:
-    return get_model_class(model_type)(**cfg)
-
-
 def chosen_model() -> str | None:
     """The command line's ``--model``, read before the model adds its own options."""
     parser = argparse.ArgumentParser(add_help=False)

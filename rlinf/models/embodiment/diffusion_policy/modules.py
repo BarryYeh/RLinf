@@ -16,7 +16,7 @@
 FiLM-conditioned 1D UNet."""
 
 import math
-from typing import Optional, Sequence
+from typing import Sequence
 
 import torch
 import torch.nn as nn
@@ -212,12 +212,10 @@ class ConditionalUnet1d(nn.Module):
         self,
         x: torch.Tensor,
         timesteps: torch.Tensor,
-        global_cond: Optional[torch.Tensor],
+        global_cond: torch.Tensor,
     ) -> torch.Tensor:
         x = x.transpose(1, 2)
-        cond = self.diffusion_step_encoder(timesteps)
-        if global_cond is not None:
-            cond = torch.cat([cond, global_cond], dim=-1)
+        cond = torch.cat([self.diffusion_step_encoder(timesteps), global_cond], dim=-1)
 
         skips = []
         for block1, block2, downsample in self.down_modules:

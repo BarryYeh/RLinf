@@ -2,7 +2,7 @@
 
 An early image-only DDPM diffusion policy (no instruction), after 180k SFT steps (`global_step_180000`; the 200k save was lost to a full disk). The project now uses Multitask DiT instead; these numbers are kept only as the Robometer study that preceded it.
 Two runs of 100 episodes each cover the held-out states: 10 tasks × trials 40–49, one rollout per state, seeds 0 and 1.
-`collect_rollouts.py` records the episodes, and [Robometer-4B](https://huggingface.co/lerobot/Robometer-4B) scores them over 8 evenly spaced frames (a study script that `robometer_judge.py` has since replaced).
+`collect_rollouts.py` records the episodes, and [Robometer-4B](https://huggingface.co/lerobot/Robometer-4B) scores them over 8 evenly spaced frames (a study script that `reward/judge.py --model robometer` has since replaced).
 
 | | Seed 0 | Seed 1 |
 |---|---|---|

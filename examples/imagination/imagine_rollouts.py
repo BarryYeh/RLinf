@@ -55,13 +55,15 @@ from pathlib import Path
 import numpy as np
 import torch
 from common import (
+    DEFAULT_MODEL_CFG,
+    REPO_PATH,
     imagined_name,
     load_policy,
     load_records,
     parse_ids,
     real_name,
     run_seeds,
-    save_episode,
+    save_episodes,
     write_summary,
 )
 from omegaconf import OmegaConf
@@ -70,9 +72,7 @@ from rlinf.utils.logging import get_logger
 
 logger = get_logger()
 
-REPO_PATH = Path(__file__).resolve().parents[2]
 ENV_CFG = REPO_PATH / "examples/embodiment/config/env/opensora_libero_spatial.yaml"
-DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
 CHUNK = 8
 RECORD_KEYS = (
     "state_id",
@@ -361,7 +361,7 @@ def main() -> None:
         if path.exists():
             with np.load(path) as episode:
                 record = {k: episode[k].item() for k in (*RECORD_KEYS, key)}
-            # Read from the real run, so episodes saved without it get it too.
+            # RECORD_KEYS leaves it out: earlier runs did not save it.
             record["source_success"] = real_success[
                 (record["state_id"], record["source_seed"])
             ]
@@ -386,11 +386,7 @@ def main() -> None:
     )
     if env.chunk != CHUNK:
         raise ValueError(f"Expected a world-model chunk of {CHUNK}, got {env.chunk}.")
-    policy = (
-        load_policy(args.model_cfg, args.ckpt, args.max_episode_steps // CHUNK)
-        if args.mode == "policy"
-        else None
-    )
+    policy = load_policy(args.model_cfg, args.ckpt) if args.mode == "policy" else None
 
     for batch_start in range(0, len(jobs), args.num_envs):
         batch = jobs[batch_start : batch_start + args.num_envs]
@@ -440,6 +436,7 @@ def main() -> None:
         frames = np.concatenate(frames, axis=1)  # [B, T + 1, H, W, 3]
         actions = np.concatenate(actions, axis=1)  # [B, T, 7]
         rm_reward = np.concatenate(rm_reward, axis=1)  # [B, T]
+        to_save = []
         for slot, (state_id, index) in enumerate(batch):
             task_id, trial_id, task = meta[state_id]
             source_seed, anchor = start[(state_id, index)]
@@ -460,15 +457,15 @@ def main() -> None:
                 "success_at_end": bool(step_success[-1]),
                 "max_rm_reward": float(rm_reward[slot, :length].max()),
             }
-            save_episode(
-                out,
-                record,
-                frames=frames[slot, : length + 1],
-                actions=actions[slot, :length],
-                rm_reward=rm_reward[slot, :length],
-                step_success=step_success,
-            )
+            arrays = {
+                "frames": frames[slot, : length + 1],
+                "actions": actions[slot, :length],
+                "rm_reward": rm_reward[slot, :length],
+                "step_success": step_success,
+            }
+            to_save.append((record, arrays))
             results.append(record)
+        save_episodes(out, to_save)
         rate = np.mean([r["success"] for r in results])
         logger.info(
             f"{len(results)}/{num_episodes} episodes, imagined success so far {rate:.3f}"

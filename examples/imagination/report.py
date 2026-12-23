@@ -36,14 +36,12 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from anchor.compare_anchors import rate_table
-from common import load_records
+from anchor.compare_anchors import rate_table, table
+from common import load_records, state_rates
 
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
-
-METRICS = {"success": "Success at any step"}
 
 
 def load_seeds(run: Path) -> dict[int, list[dict]]:
@@ -90,12 +88,12 @@ def load_arm(run: Path) -> dict[tuple[int | None, int], list[dict]]:
     }
 
 
-def success_rate(rows: list[dict], metric: str, tasks: list[int]) -> float:
+def success_rate(rows: list[dict], tasks: list[int]) -> float:
     """Mean of the per-task success rates, in percent."""
     return float(
         np.mean(
             [
-                100 * np.mean([r[metric] for r in rows if r["task_id"] == t])
+                100 * np.mean([r["success"] for r in rows if r["task_id"] == t])
                 for t in tasks
             ]
         )
@@ -121,23 +119,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def state_rates(records: list[dict], metric: str) -> dict[int, float]:
-    by_state = defaultdict(list)
-    for r in records:
-        by_state[r["state_id"]].append(r[metric])
-    return {s: float(np.mean(v)) for s, v in sorted(by_state.items())}
-
-
 def bootstrap(diff: np.ndarray, resamples: int, seed: int) -> list[float]:
     """95% interval of the mean of per-state differences, resampling states."""
     rng = np.random.default_rng(seed)
     means = diff[rng.integers(0, len(diff), (resamples, len(diff)))].mean(axis=1)
     return [float(x) for x in np.percentile(means, [2.5, 97.5])]
-
-
-def table(header: list[str], rows: list[list[str]]) -> list[str]:
-    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
-    return lines + ["| " + " | ".join(row) + " |" for row in rows]
 
 
 def main() -> None:
@@ -187,87 +173,81 @@ def main() -> None:
         "test_seeds": seeds,
         "sft_seeds": train_seeds,
     }
-    lines = []
-    for metric, label in METRICS.items():
-        rates = {
-            name: np.array(list(state_rates(rows, metric).values()))
-            for name, rows in records.items()
+    rates = {
+        name: np.array(list(state_rates(rows).values()))
+        for name, rows in records.items()
+    }
+    task_ids = np.array([task_of[s] for s in states])
+    task_sr = {
+        name: {t: 100 * float(r[task_ids == t].mean()) for t in tasks}
+        for name, r in rates.items()
+    }
+    overall = {name: float(np.mean(list(v.values()))) for name, v in task_sr.items()}
+    deltas = {}
+    names = list(arms)
+    for name in names[names.index(args.reference) + 1 :]:
+        r = rates[name]
+        diff = 100 * (r - rates[args.reference])
+        low, high = bootstrap(diff, args.resamples, args.seed)
+        deltas[name] = {"mean": float(diff.mean()), "ci95": [low, high]}
+    per_seed = {
+        name: {
+            "sft_seed": {
+                t: success_rate(
+                    [r for (u, _), rows in runs.items() if u == t for r in rows],
+                    tasks,
+                )
+                for t in train_seeds[name]
+            },
+            "test_seed": {
+                s: success_rate(
+                    [r for (_, v), rows in runs.items() if v == s for r in rows],
+                    tasks,
+                )
+                for s in seeds
+            },
         }
-        task_ids = np.array([task_of[s] for s in states])
-        task_sr = {
-            name: {t: 100 * float(r[task_ids == t].mean()) for t in tasks}
-            for name, r in rates.items()
-        }
-        overall = {
-            name: float(np.mean(list(v.values()))) for name, v in task_sr.items()
-        }
-        deltas = {}
-        names = list(arms)
-        for name in names[names.index(args.reference) + 1 :]:
-            r = rates[name]
-            diff = 100 * (r - rates[args.reference])
-            low, high = bootstrap(diff, args.resamples, args.seed)
-            deltas[name] = {"mean": float(diff.mean()), "ci95": [low, high]}
-        per_seed = {
-            name: {
-                "sft_seed": {
-                    t: success_rate(
-                        [r for (u, _), rows in runs.items() if u == t for r in rows],
-                        metric,
-                        tasks,
-                    )
-                    for t in train_seeds[name]
-                },
-                "test_seed": {
-                    s: success_rate(
-                        [r for (_, v), rows in runs.items() if v == s for r in rows],
-                        metric,
-                        tasks,
-                    )
-                    for s in seeds
-                },
-            }
-            for name, runs in by_seed.items()
-        }
-        report[metric] = {
-            "all": overall,
-            "per_seed": per_seed,
-            "per_task": task_sr,
-            "minus_reference": deltas,
-        }
+        for name, runs in by_seed.items()
+    }
+    report["success"] = {
+        "all": overall,
+        "per_seed": per_seed,
+        "per_task": task_sr,
+        "minus_reference": deltas,
+    }
 
-        lines += [f"## {label}", ""]
-        lines += table(
-            [title, *arms],
+    lines = ["## Success at any step", ""]
+    lines += table(
+        [title, *arms],
+        [
             [
-                [
-                    f"**{scope}**",
-                    *(f"**{overall[n]:.1f}%**" for n in arms),
-                ]
-            ],
+                f"**{scope}**",
+                *(f"**{overall[n]:.1f}%**" for n in arms),
+            ]
+        ],
+    )
+    lines.append("")
+    for name in arms:
+        parts = []
+        for kind, label in (("sft_seed", "SFT seed"), ("test_seed", "test seed")):
+            values = per_seed[name][kind]
+            if values:
+                keys = " / ".join(str(k) for k in values)
+                sr = " / ".join(f"{v:.1f}" for v in values.values())
+                parts.append(f"{label} {keys}: {sr}")
+        lines.append(f"- {name}, " + "; ".join(parts))
+    lines.append("")
+    for name, d in deltas.items():
+        low, high = d["ci95"]
+        lines.append(
+            f"- {name} minus {args.reference}: {d['mean']:+.1f} [{low:+.1f}, {high:+.1f}]"
         )
-        lines.append("")
-        for name in arms:
-            parts = []
-            for kind, label in (("sft_seed", "SFT seed"), ("test_seed", "test seed")):
-                values = per_seed[name][kind]
-                if values:
-                    keys = " / ".join(str(k) for k in values)
-                    sr = " / ".join(f"{v:.1f}" for v in values.values())
-                    parts.append(f"{label} {keys}: {sr}")
-            lines.append(f"- {name}, " + "; ".join(parts))
-        lines.append("")
-        for name, d in deltas.items():
-            low, high = d["ci95"]
-            lines.append(
-                f"- {name} minus {args.reference}: {d['mean']:+.1f} [{low:+.1f}, {high:+.1f}]"
-            )
-        lines.append("")
-        lines += table(
-            ["Task", *(str(t) for t in tasks)],
-            [[n, *(f"{task_sr[n][t]:.0f}" for t in tasks)] for n in arms],
-        )
-        lines.append("")
+    lines.append("")
+    lines += table(
+        ["Task", *(str(t) for t in tasks)],
+        [[n, *(f"{task_sr[n][t]:.0f}" for t in tasks)] for n in arms],
+    )
+    lines.append("")
 
     if args.selections:
         kept = {}

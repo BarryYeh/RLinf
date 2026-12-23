@@ -30,11 +30,10 @@ Writes ``--out`` as JSON.
 
 import argparse
 import json
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from common import load_records
+from common import load_records, read_jsonl, state_rates
 
 from rlinf.utils.logging import get_logger
 
@@ -54,9 +53,8 @@ def parse_args() -> argparse.Namespace:
 def judge_rows(run: Path) -> dict[str, dict]:
     path = run / "robometer_judge.jsonl"
     if not path.exists():
-        raise FileNotFoundError(f"Expected robometer_judge.py output {path}.")
-    rows = (json.loads(line) for line in open(path))
-    return {row["episode"]: row for row in rows}
+        raise FileNotFoundError(f"Expected Robometer verdicts {path}, found none.")
+    return {row["episode"]: row for row in read_jsonl(path)}
 
 
 def ranks(x: np.ndarray) -> np.ndarray:
@@ -83,17 +81,10 @@ def mmrv(real: np.ndarray, imagined: np.ndarray) -> float:
     return float(gaps.max(axis=1).mean())
 
 
-def per_state_rates(rows) -> dict[int, float]:
-    by_state = defaultdict(list)
-    for r in rows:
-        by_state[r["state_id"]].append(r["success"])
-    return {s: float(np.mean(v)) for s, v in by_state.items()}
-
-
 def closed_loop(real: Path, policy: Path) -> dict:
     real_rows = load_records(real)
-    real_rate = per_state_rates(real_rows)
-    imagined_rate = per_state_rates(judge_rows(policy).values())
+    real_rate = state_rates(real_rows)
+    imagined_rate = state_rates(list(judge_rows(policy).values()))
     states = sorted(set(real_rate) & set(imagined_rate))
     real_sr = np.array([real_rate[s] for s in states])
     imagined_sr = np.array([imagined_rate[s] for s in states])

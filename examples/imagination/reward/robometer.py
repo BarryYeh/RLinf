@@ -89,16 +89,15 @@ class RobometerRewardModel(BaseRewardModel):
                 samples, steps = [], []
                 for i in batch:
                     with np.load(paths[i]) as episode:
-                        num_frames = len(episode["frames"])
+                        frames = episode["frames"]
+                        num_frames = len(frames)
                         if (num_frames - 1) % self.stride != 0:
                             raise ValueError(
                                 f"Expected {paths[i].name} to have a multiple of "
                                 f"stride={self.stride} steps, got {num_frames - 1}."
                             )
                         steps.append(list(range(0, num_frames, self.stride)))
-                        samples.append(
-                            (episode["frames"][steps[-1]], str(episode["task"].item()))
-                        )
+                        samples.append((frames[steps[-1]], str(episode["task"].item())))
                 inputs = self.encoder.encode_samples(samples)
                 inputs = {
                     k: v.to(self.device) if hasattr(v, "to") else v

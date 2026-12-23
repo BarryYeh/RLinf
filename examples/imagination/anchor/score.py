@@ -96,14 +96,41 @@ class RealRun:
             histories, instructions = [], []
             for record in self.records[start : start + episodes_per_call]:
                 with np.load(self.episode_path(record)) as episode:
-                    if len(episode["frames"]) != self.num_chunks * self.chunk + 1:
+                    frames = episode["frames"]
+                    if len(frames) != self.num_chunks * self.chunk + 1:
                         raise ValueError(
                             f"Expected {self.num_chunks * self.chunk + 1} frames in "
-                            f"{self.episode_path(record)}, got {len(episode['frames'])}."
+                            f"{self.episode_path(record)}, got {len(frames)}."
                         )
-                    histories.append(episode["frames"][frame_ids])
+                    histories.append(frames[frame_ids])
                     instructions += [str(episode["task"])] * self.num_chunks
             yield start, np.concatenate(histories), instructions
+
+
+def save_run_cache(path: Path, run: RealRun, meta: dict, **arrays: np.ndarray) -> None:
+    """Save ``arrays`` computed from ``run``'s episodes with the settings ``meta``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, names=np.array(run.names), meta=json.dumps(meta), **arrays)
+    logger.info(f"Wrote {path}")
+
+
+def load_run_cache(path: Path, run: RealRun, meta: dict, key: str) -> np.ndarray | None:
+    """The array ``key`` of a ``save_run_cache`` file, or None without the file.
+
+    Raises:
+        ValueError: The file was computed with other settings or episodes.
+    """
+    if not path.exists():
+        return None
+    with np.load(path) as cached:
+        found = json.loads(str(cached["meta"]))
+        if found != meta or list(cached["names"]) != run.names:
+            raise ValueError(
+                f"Expected {path} computed with {meta} on the episodes of {run.path}, "
+                f"found {found}; delete it to recompute."
+            )
+        logger.info(f"Loaded {key} from {path}")
+        return cached[key]
 
 
 class AnchorScore(ABC):
@@ -247,26 +274,16 @@ class ActionChunkEntropy(AnchorScore):
             "samples": args.ace_samples,
             "batch_size": args.batch_size,
         }
-        if cache.exists():
-            with np.load(cache) as cached:
-                found = json.loads(str(cached["meta"]))
-                if found != meta or list(cached["names"]) != run.names:
-                    raise ValueError(
-                        f"Expected {cache} sampled with {meta} on the episodes of "
-                        f"{run.path}, found {found}; delete it to resample."
-                    )
-                logger.info(f"ace: loaded sampled paths from {cache}")
-                return cached["paths"]
-        paths = self._sample_paths(run)
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(cache, paths=paths, names=np.array(run.names), meta=json.dumps(meta))
-        logger.info(f"ace: wrote sampled paths to {cache}")
+        paths = load_run_cache(cache, run, meta, "paths")
+        if paths is None:
+            paths = self._sample_paths(run)
+            save_run_cache(cache, run, meta, paths=paths)
         return paths
 
     def _sample_paths(self, run: RealRun) -> np.ndarray:
         """``[episodes, num_chunks, horizon, samples, 3]`` xyz paths from each boundary."""
         args, samples = self.args, self.args.ace_samples
-        policy = load_policy(args.model_cfg, args.ckpt, run.num_chunks)
+        policy = load_policy(args.model_cfg, args.ckpt)
         generator = torch.Generator(device="cuda").manual_seed(args.seed)
         per_call = max(1, args.batch_size // (run.num_chunks * samples))
         paths = np.zeros(
@@ -424,7 +441,7 @@ class RndObservationEmbedding(AnchorScore):
     def _run_embeddings(self, run: RealRun) -> torch.Tensor:
         """``[episodes, num_chunks, D]`` embeddings of every boundary of ``run``."""
         args = self.args
-        policy = load_policy(args.model_cfg, args.ckpt, run.num_chunks)
+        policy = load_policy(args.model_cfg, args.ckpt)
         per_call = max(1, args.batch_size // run.num_chunks)
         embeddings = torch.cat(
             [

@@ -121,15 +121,6 @@ def pad_threshold(threshold: float | np.ndarray, length: int) -> np.ndarray:
     return np.concatenate([threshold, np.full(length - len(threshold), threshold[-1])])
 
 
-def normalize(episode: np.ndarray, threshold: float | np.ndarray) -> np.ndarray:
-    """``episode``'s scores over the threshold, so 1 is at threshold
-    (``normalize_scores_by_threshold``, ``add_small_score``)."""
-    padded = pad_threshold(threshold, len(episode))
-    if padded.min() <= 0:
-        raise ValueError(f"Expected positive thresholds, got {padded.min()}.")
-    return episode / padded
-
-
 def combine(normalized: list[np.ndarray], operation: str) -> np.ndarray:
     """Logical combination of methods' normalized scores: AND alarms when all are
     above 1, the smallest; OR when any is, the largest (``_combine_two_methods``)."""

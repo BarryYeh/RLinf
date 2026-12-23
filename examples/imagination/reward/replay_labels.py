@@ -29,13 +29,14 @@ Writes ``replay_judge.jsonl`` to ``--rollouts`` in ``reward/judge.py``'s format,
 
 import argparse
 import json
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 
 from examples.imagination.reward import logger
-from examples.imagination.reward.data import write_jsonl
+from examples.imagination.reward.judge import success_summary
+
+from ..common import write_jsonl
 
 RECORD_KEYS = ("state_id", "task_id", "trial_id", "task", "sample", "anchor_step")
 
@@ -95,18 +96,10 @@ def main() -> None:
         )
     rows = [label(p, replay / "episodes" / p.name, args.max_prefix_diff) for p in paths]
     write_jsonl(rollouts / "replay_judge.jsonl", rows)
-    by_task = defaultdict(list)
-    for row in rows:
-        by_task[row["task_id"]].append(row["success"])
     summary = {
         "model": "replay",
         "replay": str(replay.resolve()),
-        "episodes": len(rows),
-        "success_rate": float(np.mean([r["success"] for r in rows])),
-        "per_task": {
-            task: {"episodes": len(v), "success_rate": float(np.mean(v))}
-            for task, v in sorted(by_task.items())
-        },
+        **success_summary(rows),
     }
     (rollouts / "replay_judge_summary.json").write_text(json.dumps(summary, indent=2))
     logger.info(json.dumps(summary, indent=2))

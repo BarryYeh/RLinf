@@ -80,7 +80,7 @@ class RoPEAttention(nn.Module):
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len, rope_base)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        batch_size, seq_len, hidden_dim = x.shape
+        batch_size, seq_len, _ = x.shape
         qkv = self.qkv_proj(x).reshape(
             batch_size, seq_len, 3, self.num_heads, self.head_dim
         )

@@ -29,6 +29,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+from common import read_jsonl, write_jsonl
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,8 +47,7 @@ def main() -> None:
     rows = []
     for run in args.imagined:
         root = Path(run) / "all"
-        for line in (root / "replay_judge.jsonl").read_text().splitlines():
-            row = json.loads(line)
+        for row in read_jsonl(root / "replay_judge.jsonl"):
             if row["task_id"] != args.task:
                 continue
             path = (root / "episodes" / f"{row['episode']}.npz").resolve()
@@ -85,9 +85,13 @@ def main() -> None:
     (out / "episodes").mkdir(parents=True, exist_ok=False)
     for row in kept:
         (out / "episodes" / f"{row['episode']}.npz").symlink_to(row["path"])
-    with open(out / "labels.jsonl", "w") as f:
-        for row in sorted(kept, key=lambda row: row["episode"]):
-            f.write(json.dumps({k: v for k, v in row.items() if k != "path"}) + "\n")
+    write_jsonl(
+        out / "labels.jsonl",
+        [
+            {k: v for k, v in row.items() if k != "path"}
+            for row in sorted(kept, key=lambda row: row["episode"])
+        ],
+    )
     (out / "selection.json").write_text(json.dumps(counts, indent=2))
     print(
         f"{len(rows)} failure-anchored task-{args.task} episodes, "

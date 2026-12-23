@@ -15,8 +15,8 @@
 """Run upstream ``train.py`` (from the upstream repo root) without autograd anomaly mode.
 
 Upstream ``train.py`` turns on ``torch.autograd.set_detect_anomaly(True)`` at import.
-Anomaly mode only adds debugging checks; it changes neither the loss nor the
-gradients, and turning it off cut a step from 18.3 s to 16.0 s on an RTX PRO 6000.
+Anomaly mode only adds debugging checks that slow each step; it changes neither the
+loss nor the gradients.
 The Hydra overrides pass through.
 """
 

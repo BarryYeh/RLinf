@@ -53,7 +53,7 @@ from rlinf.utils.logging import get_logger
 
 from ..common import episode_name
 from . import fiper
-from .score import SCORES, AnchorScore, RealRun
+from .score import SCORES, AnchorScore, RealRun, load_run_cache, save_run_cache
 
 logger = get_logger()
 
@@ -150,20 +150,10 @@ def cached_scores(
     """``method``'s scores of ``run``, from ``<method>.npz`` in ``cache_dir`` or scored."""
     cache = cache_dir / f"{method.name}.npz"
     meta = {"detector": str(detector.path), "fitted_at": detector.data["fitted_at"]}
-    if cache.exists():
-        with np.load(cache) as cached:
-            found = json.loads(str(cached["meta"]))
-            if found != meta or list(cached["names"]) != run.names:
-                raise ValueError(
-                    f"Expected {cache} scored by {meta} on the episodes of {run.path}, "
-                    f"found {found}; delete it to rescore."
-                )
-            logger.info(f"Loaded {method.name} scores from {cache}")
-            return cached["scores"]
-    scores = method.score(run, cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, names=np.array(run.names), scores=scores, meta=json.dumps(meta))
-    logger.info(f"Wrote {cache}")
+    scores = load_run_cache(cache, run, meta, "scores")
+    if scores is None:
+        scores = method.score(run, cache_dir)
+        save_run_cache(cache, run, meta, scores=scores)
     return scores
 
 

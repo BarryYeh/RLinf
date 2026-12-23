@@ -34,18 +34,21 @@ import argparse
 import io
 import json
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import PIL.Image
 import pyarrow as pa
 import pyarrow.parquet as pq
+from common import read_jsonl, write_jsonl
 
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
 
 CHUNKS_SIZE = 1000
+PNG_THREADS = 8
 DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
 
 
@@ -85,7 +88,7 @@ def main() -> None:
         raise FileExistsError(f"Expected a new output directory, found {out}.")
 
     labels = Path(args.labels or rollouts / "robometer_judge.jsonl")
-    rows = [json.loads(line) for line in open(labels)]
+    rows = read_jsonl(labels)
     if args.task_id is not None:
         rows = [row for row in rows if row["task_id"] == args.task_id]
     by_state = defaultdict(list)
@@ -113,12 +116,14 @@ def main() -> None:
             length = row["success_step"] if row["success"] else len(episode["actions"])
             frames = episode["frames"][:length]
             actions = episode["actions"][:length].astype(np.float32)
+        with ThreadPoolExecutor(PNG_THREADS) as pool:
+            images = list(pool.map(png, frames))
         table = pa.table(
             {
                 "image": pa.array(
                     [
-                        {"bytes": png(frame), "path": f"frame_{t:06d}.png"}
-                        for t, frame in enumerate(frames)
+                        {"bytes": image, "path": f"frame_{t:06d}.png"}
+                        for t, image in enumerate(images)
                     ],
                     type=pa.struct([("bytes", pa.binary()), ("path", pa.string())]),
                 ),
@@ -185,13 +190,11 @@ def main() -> None:
         },
     }
     (meta / "info.json").write_text(json.dumps(info, indent=2))
-    with open(meta / "episodes.jsonl", "w") as f:
-        f.writelines(json.dumps(ep) + "\n" for ep in episodes)
-    with open(meta / "tasks.jsonl", "w") as f:
-        f.writelines(
-            json.dumps({"task_index": i, "task": task}) + "\n"
-            for i, task in enumerate(tasks)
-        )
+    write_jsonl(meta / "episodes.jsonl", episodes)
+    write_jsonl(
+        meta / "tasks.jsonl",
+        [{"task_index": i, "task": task} for i, task in enumerate(tasks)],
+    )
 
     per_task = defaultdict(lambda: {"states": set(), "episodes": 0, "frames": 0})
     for ep in episodes:

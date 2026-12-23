@@ -19,8 +19,8 @@ An upstream checkpoint holds the LoRA adapter of the language model
 to (``peft_target_module.json``) and the trained heads (``custom_heads.safetensors``).
 The export starts from the stock ``lerobot/Robometer-4B`` tensors, adds each LoRA
 delta ``alpha / r * B @ A`` to its base weight in float32, replaces every head
-tensor, and writes ``<out>/model.safetensors``, which ``robometer_judge.py --model
-<out>`` loads as is. Every adapter module and every stock head tensor must match,
+tensor, and writes ``<out>/model.safetensors``, which ``reward/judge.py --model
+robometer --weights <out>`` loads as is. Every adapter module and every stock head tensor must match,
 by name and shape. ``--identity`` writes the stock tensors unchanged, to test the
 save and load path.
 """

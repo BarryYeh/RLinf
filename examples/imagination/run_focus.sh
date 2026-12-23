@@ -35,16 +35,12 @@
 set -uo pipefail
 
 RUN=$(realpath -m "${1:?usage: run_focus.sh <run_dir>}")
-REPO=$(realpath "$(dirname "$0")/../..")
-DS=$HOME/datastorage
+# shellcheck source=examples/imagination/protocol_lib.sh
+source "$(dirname "$0")/protocol_lib.sh"
 
 TASK=${TASK:-4}
-BASE_CKPT=${BASE_CKPT:-$DS/runs/rlinf/20261102-multitask_dit_sweep/ep1/libero_spatial_sft_multitask_dit_ep1/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt}
-MODEL_CFG=${MODEL_CFG:-$REPO/examples/embodiment/config/model/multitask_dit.yaml}
 WM_CKPT=${WM_CKPT:-$DS/models/RLinf-OpenSora-LIBERO-Spatial-ep1-ctx8}
 CONDITION_FRAMES=${CONDITION_FRAMES:-8}
-STATES=${STATES:-$DS/datasets/libero_spatial_states}
-DEMOS=${DEMOS:-$DS/datasets/libero}
 REAL=${REAL:-$DS/datasets/dream/real/real_train_ep1_seeds0-1-2-42}  # real run the anchors come from
 # Failure-only anchors (anchor/select.py --no-anchor-successes) on REAL.
 ANCHORS=${ANCHORS:-$DS/runs/imagination/anchor_selection/fiper_reimpl_smoke/train_tvt6_fail/anchors.json}
@@ -52,59 +48,12 @@ FIRST_SAMPLE=${FIRST_SAMPLE:-0}
 SAMPLES=${SAMPLES:-96}
 POOL=${POOL:-}  # earlier imagined runs (space-separated) whose sim successes join the pool
 CAP=${CAP:-16}
-SEED=${SEED:-0}
-PARTS=${PARTS:-4}
-NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
-TEST_SEEDS=${TEST_SEEDS:-0,1,42}
 SFT_SEEDS=${SFT_SEEDS:-1000}
-SFT_STEPS=${SFT_STEPS:-10000}
-BASE_EVAL=${BASE_EVAL:-}  # a finished test eval of BASE_CKPT (seed_<s>/ per test seed), empty = run it
-MAIN_VENV=${MAIN_VENV:-$REPO/.venv}
-OPENSORA_VENV=${OPENSORA_VENV:-$DS/venvs/opensora}
-export HF_HOME=${HF_HOME:-$DS/cache/huggingface}
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$REPO OMP_NUM_THREADS=4 PYTHONUNBUFFERED=1
-CACHE_DIR=${CACHE_DIR:-$DS/cache/multitask_dit}
+export OMP_NUM_THREADS=4 PYTHONUNBUFFERED=1
 SETTINGS=(TASK BASE_CKPT MODEL_CFG WM_CKPT CONDITION_FRAMES STATES DEMOS REAL ANCHORS
   FIRST_SAMPLE SAMPLES POOL CAP SEED PARTS TEST_SEEDS SFT_SEEDS SFT_STEPS BASE_EVAL)
 
-IMAGINATION=$REPO/examples/imagination
-PY=$MAIN_VENV/bin/python
-mkdir -p "$RUN"
-cd "$REPO"
-log() { echo "$(date -u '+%FT%TZ') $*" | tee -a "$RUN/pipeline.log"; }
-fail() { log "FAILED: $*"; exit 1; }
-
-# Records the settings on the first run and refuses a mismatch later.
-settings=$(for name in "${SETTINGS[@]}"; do printf '%s\t%s\n' "$name" "${!name}"; done)
-SETTINGS_TSV="$settings" GIT_HEAD=$(git rev-parse HEAD) GIT_DIFF=$(git diff --stat HEAD | tail -1) \
-  $PY - "$RUN/protocol.json" <<'EOF' || exit 1
-import json, os, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-settings = dict(line.split("\t", 1) for line in os.environ["SETTINGS_TSV"].splitlines())
-if path.exists():
-    recorded = json.loads(path.read_text())["settings"]
-    if recorded != settings:
-        diff = {k: (recorded.get(k), v) for k, v in settings.items() if recorded.get(k) != v}
-        sys.exit(f"Expected the settings recorded in {path}, found changes {diff}; use a new run dir.")
-else:
-    git = {"head": os.environ["GIT_HEAD"], "diff_stat": os.environ["GIT_DIFF"]}
-    path.write_text(json.dumps({"settings": settings, "git": git}, indent=2))
-EOF
-
-# Runs "$@" as stage $1 unless it is done.
-stage() {
-  local name=$1
-  shift
-  if [ -f "$RUN/$name.done" ]; then
-    log "$name: done before, skipping"
-    return 0
-  fi
-  log "$name: start"
-  "$@" || fail "$name"
-  touch "$RUN/$name.done"
-  log "$name: done"
-}
+record_settings "${SETTINGS[@]}"
 
 imagine() {
   local out=$RUN/imagined parts p pids=() envs
@@ -143,9 +92,8 @@ EOF
       > "$out/part_$p.log" 2>&1 &
     pids+=($!)
   done
-  for p in "${pids[@]}"; do wait "$p" || return 1; done
-  mkdir -p "$out/all/episodes"
-  ln -sf "$out"/part_*/episodes/*.npz "$out/all/episodes/"
+  wait_all "${pids[@]}" || return 1
+  link_parts "$out"
 }
 
 replay() {
@@ -170,32 +118,24 @@ select_export() {
     --out "$RUN/lerobot/task_$TASK" > "$RUN/export.log" 2>&1
 }
 
-ckpt() { echo "$RUN/sft/seed_$1/imagined/checkpoints/global_step_$SFT_STEPS/actor/model_state_dict/full_weights.pt"; }
+ckpt() { sft_weights "$RUN/sft/seed_$1" imagined; }
 
 sft() {
   local t i=0 pids=()
   for t in ${SFT_SEEDS//,/ }; do
     [ -f "$(ckpt "$t")" ] && continue
-    CUDA_VISIBLE_DEVICES=$((i % NGPU)) EMBODIED_PATH=$REPO/examples/sft REPO_PATH=$REPO \
-      $PY examples/sft/train_vla_sft.py --config-path "$REPO/examples/sft/config/" \
-      --config-name libero_spatial_sft_multitask_dit \
-      runner.logger.log_path="$RUN/sft/seed_$t" runner.logger.experiment_name=imagined \
-      runner.max_steps="$SFT_STEPS" runner.save_interval="$SFT_STEPS" \
-      actor.seed="$t" actor.micro_batch_size=64 actor.global_batch_size=256 \
-      actor.model.model_path="$BASE_CKPT" actor.optim.lr=1.0e-4 \
-      actor.optim.lr_warmup_steps=500 actor.optim.total_training_steps="$SFT_STEPS" \
+    CUDA_VISIBLE_DEVICES=$((i % NGPU)) train_sft "$RUN/sft/seed_$t" imagined "$t" \
       "data.train_data_paths=[$DEMOS,$RUN/lerobot/task_$TASK]" "data.episodes_per_task=[1,null]" \
-      "data.sampling_weights=[0.5,0.5]" "data.task_ids=[$TASK]" data.cache_dir="$CACHE_DIR" \
-      > "$RUN/sft_seed_$t.log" 2>&1 &
+      "data.sampling_weights=[0.5,0.5]" "data.task_ids=[$TASK]" > "$RUN/sft_seed_$t.log" 2>&1 &
     pids+=($!)
     i=$((i + 1))
     # One SFT run per GPU at a time.
     if [ ${#pids[@]} -ge "$NGPU" ]; then
-      for p in "${pids[@]}"; do wait "$p" || return 1; done
+      wait_all "${pids[@]}" || return 1
       pids=()
     fi
   done
-  for p in "${pids[@]}"; do wait "$p" || return 1; done
+  wait_all "${pids[@]}" || return 1
   for t in ${SFT_SEEDS//,/ }; do [ -f "$(ckpt "$t")" ] || return 1; done
 }
 

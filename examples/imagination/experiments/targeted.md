@@ -4,7 +4,7 @@ Targeted imagination imagines only the 3 tasks with the largest WM gap, 8 rollou
 It skips WM and reward-model fine-tuning.
 The base policy is the Multitask DiT trained on 10 demos per task for 30k steps (ep10 @ 30k), and the WM is the stock OpenSora LIBERO-Spatial checkpoint.
 
-- **Judge.** `robometer_judge.py` scores each episode in one Robometer query over 31 frames (steps 0, 8, …, 240).
+- **Judge.** `reward/judge.py --model robometer` scores each episode in one Robometer query over 31 frames (steps 0, 8, …, 240).
   An episode succeeds when 3 scored frames in a row have a success probability above 0.5, and `success_step` is the first frame of that window.
   On the 400 real training episodes of trials 0–9 (4 reruns), it agrees with the simulator on 86% (recall 97%, precision 86%); most false positives are on task 3 (judge 57.5% vs simulator 22.5%).
 - **Tasks.** Tasks whose imagined SR (this judge on closed-loop WM rollouts) differs from the real simulator SR by at least 30 points on trials 0–9.

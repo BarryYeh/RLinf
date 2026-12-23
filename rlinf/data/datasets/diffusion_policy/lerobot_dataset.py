@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from rlinf.data.datasets.dagger.lerobot_io import _episode_parquet_path, _read_jsonl
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -87,11 +88,6 @@ def _subsample_per_task(
     return sorted(kept, key=lambda ep: int(ep["episode_index"]))
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    with path.open() as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
 def _decode_image(value: Any) -> np.ndarray:
     import PIL.Image
 
@@ -109,12 +105,12 @@ class LeRobotFrameDataset(Dataset):
     frame or last action. ``episodes_per_task`` keeps that many episodes of each
     task, chosen by ``subsample_seed``; a smaller count keeps a subset of a larger
     one. ``keep_tasks`` then drops the other tasks' episodes, so the episodes kept for
-    those tasks match a run over every task. ``advantage_tag`` reads ``meta/advantages_<tag>.parquet`` (columns
-    ``episode_index``, ``frame_index``, ``advantage``) and samples only the frames
-    labeled ``True``; the other frames still serve as history. Images
-    must be stored in the parquet files (feature dtype ``image``). The selected
-    frames are decoded once into a uint8 memmap under ``cache_dir`` so DataLoader
-    workers share them through the page cache.
+    those tasks match a run over every task. ``advantage_tag`` reads
+    ``meta/advantages_<tag>.parquet`` (columns ``episode_index``, ``frame_index``,
+    ``advantage``) and samples only the frames labeled ``True``; the other frames still
+    serve as history. Images must be stored in the parquet files (feature dtype
+    ``image``). The selected frames are decoded once into a uint8 memmap under
+    ``cache_dir`` so DataLoader workers share them through the page cache.
     """
 
     def __init__(
@@ -187,7 +183,9 @@ class LeRobotFrameDataset(Dataset):
                 )
         self.episode_indices = [int(ep["episode_index"]) for ep in episodes]
         self.episode_tasks = [ep["tasks"][0] for ep in episodes]
-        self.parquet_paths = [self._parquet_path(info, ep) for ep in episodes]
+        self.parquet_paths = [
+            _episode_parquet_path(self.root, info, ep) for ep in episodes
+        ]
         self.lengths = np.asarray([int(ep["length"]) for ep in episodes])
         self.starts = np.concatenate([[0], np.cumsum(self.lengths)[:-1]])
         self.ends = self.starts + self.lengths
@@ -203,12 +201,6 @@ class LeRobotFrameDataset(Dataset):
         logger.info(
             f"LeRobotFrameDataset: {len(episodes)} episodes, {len(self)} of "
             f"{int(self.ends[-1])} frames sampled from {self.root}"
-        )
-
-    def _parquet_path(self, info: dict[str, Any], episode: dict[str, Any]) -> Path:
-        index = int(episode["episode_index"])
-        return self.root / info["data_path"].format(
-            episode_chunk=index // int(info["chunks_size"]), episode_index=index
         )
 
     def _load_actions(self, action_key: str) -> np.ndarray:

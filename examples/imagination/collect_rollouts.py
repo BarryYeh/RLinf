@@ -58,20 +58,25 @@ import argparse
 import json
 import os
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import imageio
 import numpy as np
 import torch
 from common import (
+    DEFAULT_MODEL_CFG,
+    REPO_PATH,
+    episode_key,
     episode_name,
     load_policy,
     load_records,
     parse_ids,
+    read_jsonl,
     real_name,
     recorded_num_envs,
     run_seeds,
-    save_episode,
+    save_episodes,
     write_summary,
 )
 from omegaconf import OmegaConf
@@ -80,10 +85,7 @@ from rlinf.utils.logging import get_logger
 
 logger = get_logger()
 
-REPO_PATH = Path(__file__).resolve().parents[2]
 ENV_CFG = REPO_PATH / "examples/embodiment/config/env/libero_spatial.yaml"
-DEFAULT_MODEL_CFG = REPO_PATH / "examples/embodiment/config/model/multitask_dit.yaml"
-EPISODE_KEYS = ("seed", "sample")
 
 
 def parse_args() -> argparse.Namespace:
@@ -170,18 +172,35 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def episode_key(episode, name: str) -> str:
-    """The ``seed`` or ``sample`` field that identifies an episode."""
-    keys = [k for k in EPISODE_KEYS if k in episode]
-    if len(keys) != 1:
-        raise ValueError(
-            f"Expected one of {EPISODE_KEYS} in {name}, found {keys or 'neither'}."
-        )
-    return keys[0]
+def policy_jobs(
+    seeds: list[int],
+    trials: list[int],
+    tasks: list[int],
+    bins: np.ndarray,
+    starts: np.ndarray,
+) -> list[dict]:
+    """One job per seed, trial and task that has the trial, in that order.
+
+    ``bins`` holds each task's number of states and ``starts`` its first state id.
+    """
+    return [
+        {
+            "state_id": int(starts[task] + trial),
+            "task_id": task,
+            "trial_id": trial,
+            "seed": seed,
+            "env_seed": seed,
+        }
+        for seed in seeds
+        for trial in trials
+        for task in tasks
+        if trial < bins[task]
+    ]
 
 
-def replay_jobs(run: Path, max_episode_steps: int) -> list[dict]:
-    """Each episode of ``run`` as a job: its ids, ``seed`` or ``sample``, and actions."""
+def replay_jobs(run: Path, max_episode_steps: int, env_seed: int) -> list[dict]:
+    """Each episode of ``run`` as a job: its ids, ``seed`` or ``sample``, and actions,
+    replayed at ``env_seed``."""
     jobs = []
     for path in sorted((run / "episodes").glob("*.npz")):
         with np.load(path) as episode:
@@ -197,6 +216,7 @@ def replay_jobs(run: Path, max_episode_steps: int) -> list[dict]:
                     **{k: int(episode[k]) for k in ("state_id", "task_id", "trial_id")},
                     key: int(episode[key]),
                     "actions": actions.astype(np.float32),
+                    "env_seed": env_seed,
                 }
             )
     if not jobs:
@@ -215,10 +235,8 @@ def kept_lengths(datasets: list[str], rollouts: Path) -> dict[str, int]:
                 f"Expected {dataset} exported from {rollouts.resolve()}, found "
                 f"{selection['rollouts']}."
             )
-        with open(dataset / "meta" / "episodes.jsonl") as f:
-            for line in f:
-                row = json.loads(line)
-                lengths[row["source"]] = row["length"]
+        for row in read_jsonl(dataset / "meta" / "episodes.jsonl"):
+            lengths[row["source"]] = row["length"]
     return lengths
 
 
@@ -255,7 +273,7 @@ def prefix_jobs(
     """Each episode in ``run``, or each in ``lengths`` cut to its length, as a job.
 
     ``actions`` are the source episode's up to the anchor step, then the episode's
-    own; ``slot`` is the source's batch slot in ``real``.
+    own; ``slot`` is the source's batch slot in ``real`` and ``env_seed`` its seed.
     """
     slots = original_slots(real, num_envs)
     if lengths is None:
@@ -290,8 +308,16 @@ def prefix_jobs(
                 f"{len(job['actions'])}."
             )
         job["slot"] = slots[(job["state_id"], job["source_seed"])]
+        job["env_seed"] = job["source_seed"]
         jobs.append(job)
     return jobs
+
+
+@lru_cache(maxsize=32)
+def source_frames(path: Path) -> np.ndarray:
+    """All frames of a real episode; many replays share one."""
+    with np.load(path) as episode:
+        return episode["frames"]
 
 
 def slot_batches(jobs: list[dict], num_envs: int) -> list[list]:
@@ -375,8 +401,6 @@ def main() -> None:
                 f"Skipping {skipped} episodes whose source slot is {args.num_envs} or "
                 f"above"
             )
-        for job in jobs:
-            job["env_seed"] = job["source_seed"]
         seeds = sorted({job["env_seed"] for job in jobs})
     else:
         if args.num_envs is None:
@@ -390,25 +414,13 @@ def main() -> None:
     trials = parse_ids(args.trials) if args.trials else list(range(bins.max()))
     tasks = parse_ids(args.tasks) if args.tasks else list(range(len(bins)))
     starts = np.concatenate([[0], np.cumsum(bins)[:-1]])
-    if replay and not prefix:
-        jobs = replay_jobs(Path(args.replay_actions), args.max_episode_steps)
-        for job in jobs:
-            job["env_seed"] = seeds[0]
-    elif not replay:
-        jobs = [
-            {
-                "state_id": int(starts[task] + trial),
-                "task_id": task,
-                "trial_id": trial,
-                "seed": seed,
-                "env_seed": seed,
-            }
-            for seed in seeds
-            for trial in trials
-            for task in tasks
-            if trial < bins[task]
-        ]
-    if replay:
+    if not replay:
+        jobs = policy_jobs(seeds, trials, tasks, bins, starts)
+    else:
+        if not prefix:
+            jobs = replay_jobs(
+                Path(args.replay_actions), args.max_episode_steps, seeds[0]
+            )
         for job in jobs:
             task, trial = job["task_id"], job["trial_id"]
             if job["state_id"] != starts[task] + trial:
@@ -419,18 +431,20 @@ def main() -> None:
                 )
 
     # Batches of one env seed each, in the order of the seeds.
-    batches = []
     if not prefix:
         jobs = jobs[part::num_parts]
+    batches = []
     for seed in seeds:
         seed_jobs = [job for job in jobs if job["env_seed"] == seed]
-        if prefix:
-            batches += [(seed, b) for b in slot_batches(seed_jobs, args.num_envs)]
-        else:
-            batches += [
-                (seed, seed_jobs[start : start + args.num_envs])
+        seed_batches = (
+            slot_batches(seed_jobs, args.num_envs)
+            if prefix
+            else [
+                seed_jobs[start : start + args.num_envs]
                 for start in range(0, len(seed_jobs), args.num_envs)
             ]
+        )
+        batches += [(seed, batch) for batch in seed_batches]
     if prefix:
         batches = batches[part::num_parts]
     num_jobs = sum(job is not None for _, batch in batches for job in batch)
@@ -451,7 +465,7 @@ def main() -> None:
                 env = build_env(args, seed)
             torch.manual_seed(seed)
             if not replay:
-                policy = load_policy(args.model_cfg, args.ckpt, num_chunks)
+                policy = load_policy(args.model_cfg, args.ckpt)
             current = seed
         first_job = next(job for job in batch if job is not None)
         # The env needs a full batch; empty and padding slots repeat a job and are
@@ -495,13 +509,14 @@ def main() -> None:
         frames = np.stack(frames, axis=1)  # [B, T + 1, H, W, 3]
         actions = np.stack(actions, axis=1)  # [B, T, 7]
         success = np.stack(success, axis=1)  # [B, T]
+        to_save = []
         for slot, job in enumerate(batch):
             if job is None:
                 continue
             steps = len(job["actions"]) if replay else args.max_episode_steps
             hits = np.flatnonzero(success[slot, :steps])
             first = int(hits[0]) + 1 if len(hits) else -1
-            key = episode_key(job, "a job")
+            key = episode_key(job)
             record = {
                 "state_id": job["state_id"],
                 "task_id": job["task_id"],
@@ -515,8 +530,8 @@ def main() -> None:
             if prefix:
                 anchor = job["anchor_step"]
                 source = real_name(job["state_id"], job["source_seed"])
-                with np.load(real / "episodes" / f"{source}.npz") as episode:
-                    expected = episode["frames"][: anchor + 1].astype(np.int16)
+                expected = source_frames(real / "episodes" / f"{source}.npz")
+                expected = expected[: anchor + 1].astype(np.int16)
                 replayed = frames[slot, : anchor + 1].astype(np.int16)
                 record.update(
                     anchor_step=anchor,
@@ -524,13 +539,12 @@ def main() -> None:
                     slot=slot,
                     prefix_max_diff=int(np.abs(replayed - expected).max()),
                 )
-            save_episode(
-                out,
-                record,
-                frames=frames[slot, : steps + 1],
-                actions=actions[slot, :steps],
-                step_success=success[slot, :steps],
-            )
+            arrays = {
+                "frames": frames[slot, : steps + 1],
+                "actions": actions[slot, :steps],
+                "step_success": success[slot, :steps],
+            }
+            to_save.append((dict(record), arrays))
             records.append(record)
             task = job["task_id"]
             num_task_videos = sum(
@@ -544,6 +558,7 @@ def main() -> None:
                 video.parent.mkdir(exist_ok=True)
                 imageio.mimwrite(video, frames[slot, : steps + 1], fps=args.video_fps)
                 record["video"] = str(video.relative_to(out))
+        save_episodes(out, to_save)
         done = len(records)
         rate = np.mean([r["success"] for r in records])
         logger.info(f"{done}/{num_jobs} episodes, success rate so far {rate:.3f}")

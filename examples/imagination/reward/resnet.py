@@ -63,8 +63,9 @@ class ResnetRewardModel(BaseRewardModel):
         out = []
         for path in paths:
             with np.load(path) as episode:
-                steps = list(range(self.stride, len(episode["frames"]), self.stride))
-                frames = torch.from_numpy(episode["frames"][steps])
+                frames = episode["frames"]
+            steps = list(range(self.stride, len(frames), self.stride))
+            frames = torch.from_numpy(frames[steps])
             probs = []
             for batch in frames.split(self.batch_size):
                 x = batch.to(self.device).permute(0, 3, 1, 2).float() / 127.5 - 1.0

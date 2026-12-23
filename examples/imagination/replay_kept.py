@@ -73,8 +73,7 @@ def main() -> None:
     args = parse_args()
     kept = []
     for dataset in args.datasets:
-        with open(Path(dataset) / "meta" / "episodes.jsonl") as f:
-            kept += [json.loads(line)["source"] for line in f]
+        kept += json.loads((Path(dataset) / "selection.json").read_text())["kept"]
     replayed = defaultdict(list)
     for run in args.replays:
         for record in load_records(Path(run)):

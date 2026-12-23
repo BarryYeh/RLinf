@@ -29,11 +29,11 @@ from pathlib import Path
 import numpy as np
 
 from examples.imagination.reward import MODELS, chosen_model, get_model_class, logger
-from examples.imagination.reward.data import write_jsonl
 from examples.imagination.reward.model import BaseRewardModel
 
+from ..common import EPISODE_KEYS, write_jsonl
+
 RECORD_KEYS = ("state_id", "task_id", "trial_id", "task")
-EPISODE_KEYS = ("seed", "sample")
 
 
 def parse_model_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -99,23 +99,30 @@ def judge_episodes(
     return rows
 
 
-def summarize(
-    rows: list[dict], model: BaseRewardModel, threshold: float, consecutive: int
-) -> dict:
+def success_summary(rows: list[dict]) -> dict:
+    """Success rate of verdict ``rows``, overall and per task."""
     by_task = defaultdict(list)
     for row in rows:
         by_task[row["task_id"]].append(row["success"])
     return {
-        "model": model.name,
-        **model.describe(),
-        "threshold": threshold,
-        "consecutive": consecutive,
         "episodes": len(rows),
         "success_rate": float(np.mean([r["success"] for r in rows])),
         "per_task": {
             task: {"episodes": len(v), "success_rate": float(np.mean(v))}
             for task, v in sorted(by_task.items())
         },
+    }
+
+
+def summarize(
+    rows: list[dict], model: BaseRewardModel, threshold: float, consecutive: int
+) -> dict:
+    return {
+        "model": model.name,
+        **model.describe(),
+        "threshold": threshold,
+        "consecutive": consecutive,
+        **success_summary(rows),
     }
 
 

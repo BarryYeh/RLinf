@@ -74,8 +74,7 @@ train_inner() {
   export HF_HOME=$HOME/datastorage/cache/huggingface HF_TOKEN=$(cat ~/.cache/huggingface/token)
   export ROBOMETER_PROCESSED_DATASETS_PATH=$RUN/processed WANDB_MODE=disabled PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=${GPU:-0}
   cd "$UPSTREAM"
-  setsid --wait bash -c 'echo $$ > "$0"; exec "$@"' "$RUN/pids/$job.pid" \
-    "$PY" "$REPO/examples/imagination/robometer_ft/train_rbm.py" "${args[@]}"
+  launch "$job" "$PY" "$REPO/examples/imagination/robometer_ft/train_rbm.py" "${args[@]}"
 }
 
 # train <job> <steps> <eval steps> <hours>: train_inner under the GPU lock, queued only
@@ -90,14 +89,14 @@ train() {
     bash "$REPO/examples/imagination/robometer_ft/run.sh" _train "$job" "$2" "$3"
 }
 
-# judge <model tag> <model path> <set>: robometer_judge.py on one evaluation set (GPU 0).
+# judge <model tag> <model path> <set>: Robometer's verdicts on one evaluation set (GPU 0).
 judge() {
   local tag=$1 model=$2 set=$3 dir=$RUN/eval/$1/$3
   [ -s "$dir/robometer_judge.jsonl" ] && return 0
   mkdir -p "$dir"
   ln -sfn "$RUN/eval/sets/$set" "$dir/episodes"
-  (cd "$REPO" && CUDA_VISIBLE_DEVICES=0 "$JUDGE_PY" examples/imagination/robometer_judge.py \
-    --rollouts "$dir" --model "$model")
+  (cd "$REPO" && PYTHONPATH=$REPO CUDA_VISIBLE_DEVICES=0 "$JUDGE_PY" \
+    -m examples.imagination.reward.judge --model robometer --weights "$model" --rollouts "$dir")
 }
 
 score() {

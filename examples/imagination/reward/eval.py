@@ -42,13 +42,15 @@ from examples.imagination.reward.data import (
     human_labels,
     load_sources,
     load_table,
-    read_jsonl,
-    write_jsonl,
 )
 from examples.imagination.reward.judge import judge_episodes, parse_model_args
 
+from ..common import read_jsonl, write_jsonl
+
 BAR = {"tpr": 0.95, "tnr": 0.70}
 CHUNK = 64
+# Episode kinds scored against the sim's success, and the prefix of their set names.
+SIM_SETS = {"eval": "eval", "real": "real_test", "wmreplay": "wmreplay_test"}
 
 
 def rates(pred: list[bool], ref: list[bool]) -> dict:
@@ -74,31 +76,13 @@ def evaluation_sets(
     episodes: list[Episode], eval_labels: dict[str, bool]
 ) -> dict[str, tuple[list[Episode], str]]:
     """Set name -> (episodes, reference): ``sim``, ``replay``, ``human`` or ``human_eval``."""
-    sets = {
-        f"eval_{tag}": (
-            [e for e in episodes if e.kind == "eval" and e.tag == tag],
-            "sim",
-        )
-        for tag in sorted({e.tag for e in episodes if e.kind == "eval"})
-    }
-    for tag in sorted({e.tag for e in episodes if e.kind == "real"}):
-        sets[f"real_test_{tag}"] = (
-            [
-                e
-                for e in episodes
-                if e.kind == "real" and e.tag == tag and e.split == "test"
-            ],
-            "sim",
-        )
-    for tag in sorted({e.tag for e in episodes if e.kind == "wmreplay"}):
-        sets[f"wmreplay_test_{tag}"] = (
-            [
-                e
-                for e in episodes
-                if e.kind == "wmreplay" and e.tag == tag and e.split == "test"
-            ],
-            "sim",
-        )
+    sets = {}
+    for kind, prefix in SIM_SETS.items():
+        members = [
+            e for e in episodes if e.kind == kind and e.split in ("eval", "test")
+        ]
+        for tag in sorted({e.tag for e in members}):
+            sets[f"{prefix}_{tag}"] = ([e for e in members if e.tag == tag], "sim")
     test_imagined = [e for e in episodes if e.kind == "imagined" and e.split == "test"]
     sets["replay_test"] = (test_imagined, "replay")
     sets["human_test"] = (

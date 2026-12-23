@@ -35,6 +35,8 @@ points in ``sources`` and those without, which get no imagined rollouts.
 
 import argparse
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -66,26 +68,57 @@ def percent(count: int, total: int) -> str:
     return f"{100 * count / total:.1f}%" if total else "-"
 
 
+def table(header: Sequence[str], rows: list[list[str]]) -> list[str]:
+    """The lines of a Markdown table."""
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return lines + ["| " + " | ".join(row) + " |" for row in rows]
+
+
+def scored(rows: list[dict]) -> list[dict]:
+    """The episodes that count: of calibrated tasks, and not calibration episodes."""
+    return [r for r in rows if r["ratio"] is not None and not r["calibration"]]
+
+
+@dataclass
+class AlarmCounts:
+    """Alarms of ``scored`` episodes; ``early``: successes alarmed before succeeding."""
+
+    failed: int
+    succeeded: int
+    alarmed: int
+    early: int
+    anchors: list[int]
+
+    @classmethod
+    def of(cls, rows: list[dict]) -> "AlarmCounts":
+        failed = [r for r in rows if not r["success"]]
+        succeeded = [r for r in rows if r["success"]]
+        return cls(
+            failed=len(failed),
+            succeeded=len(succeeded),
+            alarmed=sum(r["anchor_reason"] == "alarm" for r in failed),
+            early=sum(
+                0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded
+            ),
+            anchors=[r["anchor_step"] for r in rows if r["anchor_step"] is not None],
+        )
+
+
 def rate_row(name: str, rows: list[dict], sources: dict[str, list]) -> list[str]:
     """One rate-table row over ``rows`` (``anchors.json`` episodes) and the states'
     ``sources``."""
     states = {str(r["state_id"]) for r in rows}
     anchored = states & set(sources)
-    rows = [r for r in rows if r["ratio"] is not None and not r["calibration"]]
-    failed = [r for r in rows if not r["success"]]
-    succeeded = [r for r in rows if r["success"]]
-    alarmed = sum(r["anchor_reason"] == "alarm" for r in failed)
-    early = sum(0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded)
-    anchors = [r["anchor_step"] for r in rows if r["anchor_step"] is not None]
+    c = AlarmCounts.of(scored(rows))
     return [
         name,
-        str(len(failed)),
-        str(len(succeeded)),
-        percent(alarmed, len(failed)),
-        percent(len(succeeded) - early, len(succeeded)),
-        percent(early, len(succeeded)),
-        percent(len(failed) - alarmed, len(failed)),
-        f"{np.median(anchors):.0f}" if anchors else "-",
+        str(c.failed),
+        str(c.succeeded),
+        percent(c.alarmed, c.failed),
+        percent(c.succeeded - c.early, c.succeeded),
+        percent(c.early, c.succeeded),
+        percent(c.failed - c.alarmed, c.failed),
+        f"{np.median(c.anchors):.0f}" if c.anchors else "-",
         f"{len(anchored)} / {len(states - anchored)}",
     ]
 
@@ -93,15 +126,11 @@ def rate_row(name: str, rows: list[dict], sources: dict[str, list]) -> list[str]
 def rate_table(data: dict) -> list[str]:
     """Markdown rate table of an ``anchors.json``: all tasks, then each task."""
     rows, sources = data["episodes"], data["sources"]
-    lines = [
-        "| " + " | ".join(RATE_HEADER) + " |",
-        "|" + "---|" * len(RATE_HEADER),
-    ]
-    table = [rate_row("All", rows, sources)]
+    rate_rows = [rate_row("All", rows, sources)]
     for task in sorted({r["task_id"] for r in rows}):
         task_rows = [r for r in rows if r["task_id"] == task]
-        table.append(rate_row(str(task), task_rows, sources))
-    return lines + ["| " + " | ".join(row) + " |" for row in table]
+        rate_rows.append(rate_row(str(task), task_rows, sources))
+    return table(RATE_HEADER, rate_rows)
 
 
 class Anchors:
@@ -110,11 +139,7 @@ class Anchors:
         self.data = data
         combine = f" {data['settings']['combine']} "
         self.label = label or combine.join(data["methods"])
-        rows = [
-            r
-            for r in data["episodes"]
-            if r["ratio"] is not None and not r["calibration"]
-        ]
+        rows = scored(data["episodes"])
         self.rows = rows
         self.chunk = data["chunk"]
         self.ratio = np.array([r["ratio"] for r in rows])
@@ -130,19 +155,14 @@ class Anchors:
         return f"{value:.3f} ({trying.sum()})"
 
     def alarms(self, mask: np.ndarray) -> str:
-        rows = [r for r, keep in zip(self.rows, mask) if keep]
-        failed = [r for r in rows if not r["success"]]
-        succeeded = [r for r in rows if r["success"]]
-        alarmed = sum(r["anchor_reason"] == "alarm" for r in failed)
-        early = sum(0 <= r["alarm_step"] < r["first_success_step"] for r in succeeded)
-        anchors = [r["anchor_step"] for r in rows if r["anchor_step"] is not None]
+        c = AlarmCounts.of([r for r, keep in zip(self.rows, mask) if keep])
         where = (
-            f"{np.median(anchors):.0f} ({np.percentile(anchors, 25):.0f}-"
-            f"{np.percentile(anchors, 75):.0f})"
-            if anchors
+            f"{np.median(c.anchors):.0f} ({np.percentile(c.anchors, 25):.0f}-"
+            f"{np.percentile(c.anchors, 75):.0f})"
+            if c.anchors
             else "-"
         )
-        return f"{alarmed}/{len(failed)} | {early}/{len(succeeded)} | {where}"
+        return f"{c.alarmed}/{c.failed} | {c.early}/{c.succeeded} | {where}"
 
 
 def main() -> None:

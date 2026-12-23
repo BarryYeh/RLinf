@@ -14,14 +14,14 @@
 
 """Export real and imagined episodes as Robometer (RBM) training data.
 
-Episodes, labels and the split by init state come from the reward classifier's
-table (``classifier.data.build_episodes``). Imagined episodes are the labeled ones:
+Episodes, labels and the split by init state come from the reward models' table
+(``reward.data.build_episodes``). Imagined episodes are the labeled ones:
 Robometer and the LIBERO replay agree, or a human labeled them. Train and val each
 hold as many real as imagined episodes: per task, the real ones are subsampled to
 the imagined count, keeping real's own failure share in that task.
 
 Each episode is stored as ``--frames`` frames spaced evenly over a span, in the
-orientation ``robometer_judge.py`` feeds. Failures keep their whole episode. A
+orientation ``reward/robometer.py`` feeds. Failures keep their whole episode. A
 success keeps frames after its first success frame (the sim's for real episodes, the
 replay's for auto-labeled imagined ones, the marked frame for human-labeled ones),
 which lands on stored frame ``success_index``.
@@ -54,7 +54,9 @@ from pathlib import Path
 
 import numpy as np
 
-from examples.imagination.classifier.data import Episode, build_episodes, load_sources
+from examples.imagination.reward.data import Episode, build_episodes, load_sources
+
+from ..common import write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -297,9 +299,7 @@ def main() -> None:
             f"{split}: {len(chosen)} episodes, {dict(sorted(tally.items()))}, failure share {share}"
         )
 
-    with open(out / "selection.jsonl", "w") as f:
-        for row in selection:
-            f.write(json.dumps(row) + "\n")
+    write_jsonl(out / "selection.jsonl", selection)
     summary["imagined_label_counts"] = counts
     summary["success_cutoff"] = SUCCESS_CUTOFF
     summary["success_index"] = success_index(args.frames)

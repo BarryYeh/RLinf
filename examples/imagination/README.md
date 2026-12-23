@@ -68,6 +68,7 @@ WM fine-tuning runs in the external [RLinf/opensora](https://github.com/RLinf/op
 | `run_focus.sh` | Runs the default focused-task setup end to end (see [Protocol](#protocol)) | — |
 | `focus_select.py` | The focused task's training pool: sim-labeled failure-anchored successes, at most `--cap` per state | `.venv` |
 | `run_protocol.sh` | Runs the multi-task protocol (see [Multi-task protocol](#multi-task-protocol))[^multitask] | — |
+| `protocol_lib.sh` | Settings, resumable stages, and the SFT command shared by the two scripts above | — |
 | `sample_init_states.py` | Samples and splits new initial states (see [Initial states](#initial-states)) | `.venv` |
 | `collect_rollouts.py` | Rolls a policy out in LIBERO and saves every episode; `--replay-actions` replays stored actions instead, after the real source's actions up to the anchor with `--prefix-real` | `.venv` |
 | `anchor/fit.py` | Fits the FIPER failure detector on a calibration run (see [Failure anchors](#failure-anchors)) | `.venv` |
